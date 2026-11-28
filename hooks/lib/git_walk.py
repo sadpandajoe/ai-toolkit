@@ -19,7 +19,7 @@ import shell_dirs
 import shell_lex
 import shell_payloads
 import shell_values
-from git_rules import BRACES_UNREADABLE, ENV_CLEARED, GIT_UNREADABLE_MAYBE, SUBCOMMAND_UNREADABLE, UNSET, VALUES_UNREADABLE, unread_config_source
+from git_rules import BRACES_UNREADABLE, ENV_CLEARED, GIT_UNREADABLE_MAYBE, LATER_GIT_UNREADABLE, SUBCOMMAND_UNREADABLE, UNSET, VALUES_UNREADABLE, unread_config_source
 
 
 SHELL_KEYWORDS = {"if", "then", "do", "else", "elif", "while", "until", "for", "select", "case", "!", "{"}
@@ -46,38 +46,58 @@ def subcommand_readings(word: str, shell_vars: dict) -> list[str]:
     return known or ["push", "commit"]
 
 
-def may_run_git(tokens: list[str], j: int, end: int) -> bool:
+def git_word_after(tokens: list[str], k: int, end: int) -> int:
+    """The index of the first word from `k` on that is not one of git's options or a redirection
+    (`git -C d 2>/dev/null push`, `$GIT 2>/dev/null commit`: the subcommand)."""
+    while k < end and not ("$" in tokens[k] or "`" in tokens[k]):
+        if tokens[k] in shell_tokens.REDIRECTIONS:
+            k += 2  # the operator and its target
+        elif isinstance(tokens[k], shell_tokens.FdWord) and k + 1 < end:
+            k += 1
+        elif tokens[k].startswith("-"):
+            k += 2 if tokens[k] in GIT_GLOBAL_VALUE else 1
+        else:
+            break
+    return k
+
+
+def substitution_close(tokens: list[str], start: int, end: int) -> int | None:
+    """The index of the `)` that closes the `$(` at token `start` (`$`, `(`, ..., `)`)."""
+    depth = 0
+    for index in range(start + 1, end):
+        if tokens[index] == "(":
+            depth += 1
+        elif tokens[index] == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def may_run_git(tokens: list[str], j: int, end: int, aliases: frozenset = frozenset()) -> bool:
     """Whether the word at token `j`, behind a command the guard does not know, may start a
-    command that runs git: git followed by a git command (`setsid git push`; `pytest -k git
-    tests` names none), a dashed entry point (`git-push`), a shell with a `-c` text, or a
-    command that runs the rest of its words (`env`, `sudo`, `eval`), with git among them."""
+    command that runs git: git followed by a git command or a configured alias (`setsid git push`,
+    `setsid git ci`; `pytest -k git tests` names none), a dashed entry point (`git-push`), an
+    expansion a git command follows (`$GIT`, an unquoted `$(which git)`), a shell with a `-c` text,
+    or a command that runs the rest of its words (`env`, `sudo`, `eval`), with git among them."""
     word = tokens[j]
     name = shell_tokens.head_name(word)
+    if word == "$" and j + 1 < end and tokens[j + 1] == "(":
+        # `setsid $(which git) commit`: the lexer splits the substitution into its own tokens
+        close = substitution_close(tokens, j, end)
+        k = git_word_after(tokens, close + 1, end) if close is not None else end
+        return k < end and tokens[k] in (git_command_names() or GIT_COMMANDS)
     if is_git_executable(word) or (("$" in word or "`" in word) and "git" in shell_tokens.may_be(word, {"git"})):
-        k = j + 1
-        while k < end and not ("$" in tokens[k] or "`" in tokens[k]) and (
-            tokens[k].startswith("-")
-            or tokens[k] in shell_tokens.REDIRECTIONS
-            or (isinstance(tokens[k], shell_tokens.FdWord) and k + 1 < end)
-        ):
-            # git's options and a redirection with its descriptor and target (`git 2>/dev/null push`)
-            if tokens[k] in shell_tokens.REDIRECTIONS:
-                k += 2
-            elif isinstance(tokens[k], shell_tokens.FdWord):
-                k += 1
-            else:
-                k += 2 if tokens[k] in GIT_GLOBAL_VALUE else 1
+        k = git_word_after(tokens, j + 1, end)
         defines_alias = any("alias." in t.lower() for t in tokens[j + 1 : k])  # `-c alias.x=`, `--config-env=alias.x=V`
         expanded = k < end and ("$" in tokens[k] or "`" in tokens[k] or ("{" in tokens[k] and "," in tokens[k]))
-        return k < end and (tokens[k] in GIT_COMMANDS or defines_alias or expanded)
+        return k < end and (tokens[k] in GIT_COMMANDS or tokens[k] in aliases or defines_alias or expanded)
     if name.startswith("git-") and name[4:] in GIT_COMMANDS:
         return True
     if "$" in word or "`" in word:
         # `setsid $GIT push`, `svn --username "$U" commit`: an expansion a git command name follows
         # may be git (read by git's own rules: `parse_git_actions`' maybe-git reading)
-        k = j + 1
-        while k < end and tokens[k].startswith("-"):
-            k += 2 if tokens[k] in GIT_GLOBAL_VALUE else 1
+        k = git_word_after(tokens, j + 1, end)
         names = git_command_names() or GIT_COMMANDS
         return k < end and tokens[k] in names
     rest = tokens[j + 1 : end]
@@ -349,6 +369,20 @@ def segment_end_index(tokens: list[str], start: int) -> int:
     return end
 
 
+def command_end_index(tokens: list[str], start: int) -> int:
+    """`segment_end_index`, stepping over each `$( ... )` as one word (`setsid $(which git) commit`
+    is one command; the lexer gives the substitution's parentheses tokens of their own)."""
+    end = start
+    while end < len(tokens) and tokens[end] not in SEPARATORS:
+        if tokens[end] == "$" and end + 1 < len(tokens) and tokens[end + 1] == "(":
+            close = substitution_close(tokens, end, len(tokens))
+            if close is None:
+                return len(tokens)
+            end = close
+        end += 1
+    return end
+
+
 def git_words(tokens: list[str], start: int, untrusted: bool) -> tuple[list[str], list[int], int, bool]:
     """The words of the git command at `start`: its substitutions are one word each and its
     redirections are gone, so globals, subcommand and arguments are read from git's own words."""
@@ -501,10 +535,11 @@ def parse_git_actions(
         what it runs (`may_run_git`), each read as the command from there to the end of the
         command. Past `LATER_GIT_LIMIT` of them, the command is one unreadable action, which
         blocks."""
-        end = segment_end_index(tokens, start + 1)
-        starts = [j for j in range(start + 1, end) if may_run_git(tokens, j, end)]
+        end = command_end_index(tokens, start + 1)
+        aliases = configured_aliases(new_action(current_workdir, inherited_alias_map, env_assignments, parens_untrusted, shell_dir()))
+        starts = [j for j in range(start + 1, end) if may_run_git(tokens, j, end, aliases)]
         if len(starts) > LATER_GIT_LIMIT:
-            return [{**new_action(None, {}, {}, True), "subcommand": "push", "unreadable": True}]
+            return [unreadable_action(LATER_GIT_UNREADABLE)]
         found: list[dict] = []
         for j in starts:
             found.extend(recurse(tokens[j:end], current_workdir, dict(env_assignments)))
@@ -545,6 +580,7 @@ def parse_git_actions(
         maybe_starts[0] += 1
         if maybe_starts[0] > MAYBE_GIT_LIMIT:
             return [unreadable_action(GIT_UNREADABLE_MAYBE)] if maybe_starts[0] == MAYBE_GIT_LIMIT + 1 else []
+        words = shell_lex.drop_redirections(words)  # `$GIT 2>/dev/null commit -n`: git reads none of them
         if not words:
             return []
         found = parse_git_actions(
@@ -558,7 +594,9 @@ def parse_git_actions(
                 continue
             workdir = action.get("workdir")
             located = action.get("git_dir") or "GIT_DIR" in action.get("env", {})
-            if workdir is not None and not located and shell_dirs.git_toplevel(workdir) is None:
+            # (`git init -q && $GIT commit ...`: an earlier `git init` or `clone` may make one)
+            created = any(earlier.get("subcommand") in {"init", "clone"} for earlier in actions)
+            if workdir is not None and not located and not created and shell_dirs.git_toplevel(workdir) is None:
                 continue
             kept.append({**action, "maybe_git": action.get("maybe_git") or head})
         return kept
@@ -827,7 +865,7 @@ def parse_git_actions(
                 i += 1
             continue
         if command_start and shell_tokens.head_name(token) == "env":
-            segment_end = segment_end_index(tokens, i + 1)
+            segment_end = command_end_index(tokens, i + 1)  # (`env X=1 $(which git) commit`: one command)
             env_workdir = current_workdir
             child_env = dict(env_assignments)
             j = i + 1
@@ -1149,6 +1187,17 @@ def git_command_names() -> frozenset[str] | None:
         return None
     names = frozenset(result.stdout.split())
     return names if result.returncode == 0 and names else None
+
+
+def configured_aliases(action: dict) -> frozenset:
+    """The alias names the configuration of the action's directory defines (one query, cached), so
+    a configured alias behind a command the guard does not know is read as git (`setsid git ci`).
+    Unreadable configuration defines none here; the alias itself is then unread, as a literal
+    `git ci` would be."""
+    listed = git_output(action, ["config", "--name-only", "--list"])
+    if not listed:
+        return frozenset()
+    return frozenset(line[6:] for line in listed.splitlines() if line.lower().startswith("alias."))
 
 
 def expand_configured_alias(action: dict) -> list[dict]:

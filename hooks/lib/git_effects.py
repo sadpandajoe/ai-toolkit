@@ -289,7 +289,8 @@ def am_effect(_action: dict, args: list[str]) -> Effect:
 
 
 def stash_effect(_action: dict, args: list[str]) -> Effect:
-    verb = next((arg for arg in args if not arg.startswith("-")), "push")
+    # `git stash -m wip`, `git stash -- file`: options or `--` first mean `push`, as git reads it
+    verb = args[0] if args and not args[0].startswith("-") else "push"
     if verb == "branch":
         return Effect(branch=U, index=U)
     if verb in {"apply", "pop"}:

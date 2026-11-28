@@ -153,6 +153,10 @@ GIT_UNREADABLE_MAYBE = (
     "this command has more expansions that may be git than the guard reads (16), and one may push "
     "or commit. Run git by its name."
 )
+LATER_GIT_UNREADABLE = (
+    "behind a command the guard does not know, this command has more words that may start git than "
+    "the guard reads (16), and one may push or commit. Split it into plain commands."
+)
 BRACES_UNREADABLE = (
     "a brace word in this git command makes more words than the guard reads (1,024), and one may be "
     "a push or commit flag or main. Spell the words out."
@@ -631,6 +635,12 @@ def check_push(action: dict) -> None:
                 "the guard cannot read which branch this push updates (its destination "
                 f"`{dest}` is expanded by the shell), and force-pushing or deleting main/master "
                 "is not allowed. Name the branch (`git push --force origin <branch>`)."
+            )
+        elif "{}" in dest and (push_force or delete_push or deleting_ref):
+            raise block(
+                "the guard cannot read which branch this push updates (its destination "
+                f"`{dest}` is filled in by the command that runs it, as `find -exec` and `xargs -I{{}}` "
+                "do), and force-pushing or deleting main/master is not allowed. Name the branch."
             )
         if MAIN_REF.fullmatch(dest or "") or "*" in dest:  # a glob may be main
             dest_main = True

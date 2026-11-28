@@ -862,7 +862,8 @@ def commands(
             braced_text = joined_words(expanded) if expanded is not None else None
             if braced_text is None or depth >= DEPTH_LIMIT or not walk.charge(len(braced_text)):
                 said = " ".join(segment)
-                if WORD_GH.search(said) or WORD_GIT.search(said) or "AITK_PR_READY" in said or "SKIP_PRECHECK" in said:
+                # (git past the limit is the git walker's: `BRACES_UNREADABLE`)
+                if WORD_GH.search(said) or "AITK_PR_READY" in said or "SKIP_PRECHECK" in said:
                     yield Command([], {}, None, True, said[:2000], True)  # past the limit: unreadable
             elif expanded != segment:
                 yield from commands(

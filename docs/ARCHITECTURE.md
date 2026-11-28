@@ -187,8 +187,9 @@ checks nothing is visible in the record. Its known limits:
   that runs its words hands it the stdin (`... | docker exec -i app bash`).
   Not read: a script file (`bash x.sh`, also one the same command writes
   first), a payload in a variable (`bash -c "$X"`, `eval "$X"`), words from
-  stdin (`... | xargs gh`), other interpreters (`python3 -`, `perl -e`, `node
-  -e`) and a `<<-` whose delimiter follows a space;
+  stdin (`... | xargs gh`, `... | xargs git add`), other interpreters
+  (`python3 -`, `perl -e`, `node -e`) and a `<<-` whose delimiter follows a
+  space;
 - a digit word or `{name}` glued to `<` or `>` after a word boundary is a file
   descriptor (`2>&1`, `{fd}>x`) and is no word; a digit apart from the operator
   (`-o 5 >x`) is an argument, and `gh` reads the command both ways;
@@ -219,8 +220,12 @@ checks nothing is visible in the record. Its known limits:
   ref-wide flag or a long `--no-verify`, and the text that can be its value
   (the segments that write it, here-strings, here-document bodies) is read as
   text. Positional parameters are split in the same two places. Not seen: a
-  multi-word value used unquoted among git's arguments, and a variable set for
-  later commands through a file the shell sources at start;
+  multi-word value used unquoted among git's arguments, a value that is only
+  part of a word or a function's positional parameter in a push option or
+  refspec (`F=force; git push --$F origin main`, `git push origin main
+  ${X}--force`, `f() { git push $1 origin main; }; f --force`), a push option
+  from the session environment (`git push origin main $F`), and a variable set
+  for later commands through a file the shell sources at start;
 - brace words are expanded in bash's order, sequences included, for the whole
   segment in both walkers (`git {push,origin} --force main`, `{gh,pr} merge 12`,
   `ma{i..i}n`); past 1,024 words a segment that names git or gh blocks. A
@@ -229,7 +234,8 @@ checks nothing is visible in the record. Its known limits:
   quoted brace in another word is expanded too (an accepted over-block);
 - an expansion the guard cannot resolve, as the command name (`$GIT`, `$(which
   git)`, a backtick span) or behind a command that is not a printing one with a
-  git command name after it (`setsid $GIT push`, `svn --username "$U" commit`),
+  git command name after it (`setsid $GIT push`, `setsid $(which git) 2>/dev/null
+  commit`, `svn --username "$U" commit`),
   is read as git by git's own rules, in command order and with the command's
   environment: it blocks what a literal `git` there would. A reading whose
   subcommand is no git command, that runs outside any repository, or whose
@@ -239,10 +245,13 @@ checks nothing is visible in the record. Its known limits:
   unknown-option rule, but a commit's known options and literal paths are
   still read (`$(which git) commit -a --bogus` stages a tracked state file).
   The words after it also block when they push with a force, delete or
-  no-verify flag or define an alias. Behind a command the guard does not know (`setsid`,
-  `caffeinate`, `flock x`, or an option's value it takes for the command:
-  `exec -a echo`), a later word that may start git is read as the command too;
-  past 16 of them the command blocks. A printing command (`echo git push`) runs
+  no-verify flag or define an alias. Behind a command the guard does not know
+  (`setsid`, `caffeinate`, `flock x`, or an option's value it takes for the
+  command: `exec -a echo`), a later word that may start git (git with a git
+  command or an alias the repository configures, `setsid git ci`) is read as
+  the command too; past 16 of them the command blocks. A forced or deleting
+  push to a placeholder another program fills (`find ... -exec git push -f
+  origin {}`, `xargs -I{}`) blocks. A printing command (`echo git push`) runs
   none. Accepted over-blocks: a word list or a remote command that holds a
   forced push (`for w in git push --force ...`, `ssh host git push --force
   origin main`, `docker exec app git push ...`). git nested more than 8 levels

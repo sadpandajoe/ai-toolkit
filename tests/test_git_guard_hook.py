@@ -12,6 +12,7 @@ AITK_PR_READY=1.
 from __future__ import annotations
 
 import io
+import itertools
 import json
 import os
 import re
@@ -3438,6 +3439,83 @@ class GitGuardHookTests(unittest.TestCase):
                 ("git add tracked.txt && git commit -m x", repo, 0),
             )
         )
+
+    def test_git_behind_a_wrapper_blocks_whatever_it_is_spelled(self) -> None:
+        # whenever `W git ARGS` blocks, `W <spelling> ARGS` blocks too: an unquoted `$(...)`, a
+        # redirection after the expansion, and a configured alias were the shapes missed
+        base = Path(tempfile.mkdtemp(dir=self.temporary.name))
+        untracked = self.make_repo(base / "untracked")
+        git(untracked, "commit", "-q", "--allow-empty", "-m", "base")
+        (untracked / "PROJECT.md").write_text("state\n")
+        aliased = self.make_repo(base / "aliased")
+        git(aliased, "commit", "-q", "--allow-empty", "-m", "base")
+        git(aliased, "config", "alias.pf", "push --force origin main")
+        git(aliased, "config", "alias.aa", "add -A")
+        (aliased / "PROJECT.md").write_text("state\n")
+        feature = str(self.feature)
+
+        def code(command: str, cwd: str) -> int:
+            try:
+                git_guard.evaluate(command, cwd, {})
+            except git_guard.Blocked:
+                return 2
+            return 0
+
+        wrappers = ("setsid ", "xcrun ", "env X=1 ", "caffeinate -i ")
+        spellings = ("$GIT", "$(which git)", '"$(which git)"', "`which git`", "$(command -v git)")
+        argsets = (
+            (feature, "commit --no-verify -m x"),
+            (feature, "-c core.hooksPath=/dev/null commit -m x"),
+            (feature, "checkout main && git push -f origin HEAD"),
+            (str(untracked), "add -f PROJECT.md && git commit -m x"),
+        )
+        for wrapper, redirection, (cwd, args) in itertools.product(wrappers, ("", " 2>/dev/null"), argsets):
+            self.assertEqual(2, code(f"{wrapper}git{redirection} {args}", cwd))
+            for spelling in spellings:
+                command = f"{wrapper}{spelling}{redirection} {args}"
+                with self.subTest(command=command):
+                    self.assertEqual(2, code(command, cwd))
+        for wrapper in wrappers:
+            for command in (f"{wrapper}git pf", f"{wrapper}git aa && git commit -m x"):
+                with self.subTest(command=command):
+                    self.assertEqual(2, code(command, str(aliased)))
+        for command, cwd in (
+            ("pytest -k git tests", feature),
+            ("setsid $(npm bin)/eslint .", feature),
+            ("time $PY -m pytest && git commit -m x", feature),
+            ("setsid $(which git) status", feature),
+            ("setsid $(which git) commit -m x", feature),
+            ("env X=1 $(which git) push origin feature", feature),
+            ("setsid git ci-check", str(aliased)),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(0, code(command, cwd))
+
+    def test_the_eighth_reviews_smaller_findings_hold(self) -> None:
+        outside = Path(tempfile.mkdtemp(dir=self.temporary.name))
+        self.hook_codes(
+            (
+                # `git init` makes the repository a maybe-git commit runs in
+                ("git init -q && $GIT commit --allow-empty -n -m x", outside, 2),
+                ("$GIT commit -m x", outside, 0),
+                # a placeholder another program fills is no branch the guard can read
+                ("xargs -I{{}} git push --force origin {{}} <<< main", self.feature, 2),
+                ("find . -maxdepth 0 -exec git push --force origin {{}} \\;", self.feature, 2),
+                ("xargs -I{{}} git push origin {{}} <<< feature", self.feature, 0),
+                # options or `--` first make a stash a push
+                ("git stash -m wip && git commit -m x", self.feature, 0),
+                ("git stash -- file.txt && git commit -m x", self.feature, 0),
+                ("git stash pop && git commit -m x", self.feature, 2),
+            )
+        )
+        for command, message in (
+            ("git add f{1..2000}.txt && git commit -m x", "brace word"),
+            ("x" + " git status" * (git_walk.LATER_GIT_LIMIT + 1), "more words that may start git"),
+        ):
+            with self.subTest(command=command):
+                with self.assertRaises(git_guard.Blocked) as raised:
+                    git_guard.evaluate(command, str(self.feature), {})
+                self.assertIn(message, str(raised.exception))
 
     def test_the_guards_queries_never_take_the_commands_inline_config(self) -> None:
         argv, _workdir = guard_base.git_base({"workdir": "/x", "configs": ["core.fsmonitor=touch m", "alias.x=y"]})

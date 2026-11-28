@@ -73,7 +73,12 @@
   - brace words, expanded in bash's order (`git {push,origin} --force main`);
   - an expansion that may be git (`$GIT`, `$(which git)`), read by git's own
     rules. A commit behind one (`$GIT commit -m x`, `svn --username "$U"
-    commit`) is no longer blocked outright: the one loosening;
+    commit`) is no longer blocked outright: the one loosening. Behind a
+    command the guard does not know, an unquoted `$(which git)`, a
+    redirection after the expansion and a configured alias are read too
+    (`setsid $(which git) commit -n`, `setsid git ci`);
+  - a forced push to a placeholder another program fills (`find ... -exec
+    git push -f origin {}`, `xargs -I{}`);
   - what git changes on the way, from one table of neutral subcommands
     (`git_effects`):
     - the branch: `git branch -M main`, `git checkout main --`;
