@@ -91,7 +91,15 @@
     - the index: `git mv` to a state file, `git checkout other -- '*.md'`;
     - commits made without `git commit`: `merge --continue`, `write-tree`;
     - where a push with no refspec goes: `push.default=matching`;
-    - `core.hooksPath` and `commit.gpgSign` writes, `HUSKY=0`, `SKIP=`.
+    - `core.hooksPath` and `commit.gpgSign` writes, `HUSKY=0`, `SKIP=`;
+    - what a patch mode or another program stages: `checkout -p other`,
+      `reset -p other`, `commit -p`, `commit --interactive`, `find -exec git
+      add {} +`, `... | xargs git add`;
+    - `git config` read by git's grammar, the newer subcommands too: `git
+      config core.hooksPath get` writes, `--remove-section core`,
+      `--rename-section branch.x branch.feature` and `include.path` block, and
+      `git config core.hooksPath`, a read, is no longer blocked;
+    - `pull --set-upstream` and `fetch --set-upstream` before a forced push.
   - staged paths, now listed raw and from the top of the repository: a
     staged `.ai-toolkit/café.md`, and a root `PROJECT.md` committed from a
     subdirectory under `diff.relative=true`.

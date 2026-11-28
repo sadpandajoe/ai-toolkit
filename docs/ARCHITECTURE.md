@@ -187,7 +187,8 @@ checks nothing is visible in the record. Its known limits:
   that runs its words hands it the stdin (`... | docker exec -i app bash`).
   Not read: a script file (`bash x.sh`, also one the same command writes
   first), a payload in a variable (`bash -c "$X"`, `eval "$X"`), words from
-  stdin (`... | xargs gh`, `... | xargs git add`), other interpreters
+  stdin (`... | xargs gh`; git's words behind `xargs` end with a placeholder,
+  so `... | xargs git add` stages unknown paths), other interpreters
   (`python3 -`, `perl -e`, `node -e`) and a `<<-` whose delimiter follows a
   space;
 - a digit word or `{name}` glued to `<` or `>` after a word boundary is a file
@@ -274,17 +275,26 @@ checks nothing is visible in the record. Its known limits:
   push of HEAD makes the branch unknown; `cherry-pick -n`, `merge --squash`,
   `stash pop` or an unlisted command before a commit blocks it (run the commit
   as a command of its own); `git mv`, a tree read into the index (`checkout X --
-  f`, `reset X -- f`, `restore --source`, read by git's own pathspec rules, so
-  `'*.md'` and `:(icase)` count, and every path of the tree for
-  `--pathspec-from-file`), `submodule add`, `reset --soft`, `commit -a` and a
-  commit's own pathspecs name what they stage; `git checkout main --`, with
-  nothing after the `--`, is a branch switch; `add --pathspec-from-file` and
-  `update-index --stdin` stage unknown paths; and
+  f`, `reset X -- f`, `restore --source`, and `checkout -p X`/`reset -p X`,
+  whose every hunk may be taken, read by git's own pathspec rules, so `'*.md'`
+  and `:(icase)` count, and every path of the tree for
+  `--pathspec-from-file`), `submodule add`, `reset --soft`, `commit -a` and
+  `commit -p` (the tracked changes) and a commit's own pathspecs name what they
+  stage; `git checkout main --`, with nothing after the `--`, is a branch
+  switch; `add --pathspec-from-file`, `update-index --stdin`, `commit
+  --interactive` and a path another program fills in (`find -exec git add {}
+  +`, and `xargs git add`, whose words the guard ends with such a placeholder)
+  stage unknown paths; and
   `merge`/`rebase`/`cherry-pick`/`revert --continue`, `am --continue` and
-  `write-tree` get the state-file rule. `branch -u`, `remote rename` and `push
-  -u` make the destination of a later forced push with no refspec unknown. A
-  `git config` write or unset of `core.hooksPath`, `commit.gpgSign` turned off,
-  and `core.hooksPath` inline on any git command block; so do `pull
+  `write-tree` get the state-file rule. `branch -u`, `remote rename`, `push
+  -u` and `pull`/`fetch --set-upstream` make the destination of a later forced
+  push with no refspec unknown. A `git config` write or unset of
+  `core.hooksPath` (a removed or renamed `core` section and `--edit` too), an
+  include (`include.path`, `includeIf.*.path`), `commit.gpgSign` turned off (or
+  the `commit` section removed), and `core.hooksPath` inline on any git command
+  block, read in git 2.39's grammar and a newer git's subcommands (`git config
+  set`): a verb counts only first (`git config core.hooksPath get` stores
+  `get`), and one operand alone is a read; so do `pull
   --no-verify`, `am -n`, and `HUSKY=0` or `SKIP=...` on a commit, a push, or a
   merge, `am`, rebase, pull, cherry-pick or revert. A
   push is forced by its configuration too: `-c remote.<r>.push=...main` (`+`
@@ -292,7 +302,8 @@ checks nothing is visible in the record. Its known limits:
   matching`, an inline push key with a value the guard cannot read, or a `git
   config` of a push-destination key (`remote.*.push`, `remote.*.mirror`,
   `push.*`, `remote.pushDefault`, `branch.*.merge|remote|pushRemote`, dotted
-  remote names too) earlier in the command. `git send-pack` is read like a
+  remote names too, or a renamed or removed `remote.*` or `branch.*` section)
+  earlier in the command. `git send-pack` is read like a
   push, `--prune` with a glob refspec like a delete. Not modelled: a plain,
   unforced push to main (`gh pr checkout 12 && git push origin HEAD:main`),
   which GitHub's branch protection refuses, and programs that run git

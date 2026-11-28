@@ -65,7 +65,9 @@ def own_args(args: list[str]) -> list[str]:
 
 
 UNKNOWN_ADDED = "\ue001"  # a staged path an expansion names (`git add -f $F`)
-EXPANDED_PATH = re.compile(r"[$`]")  # a parameter or command substitution: what it names is unknown
+# a parameter or command substitution, or a placeholder another program fills (`find -exec git add
+# {} +`, and `xargs git add`, whose words the walker ends with one): what it names is unknown
+EXPANDED_PATH = re.compile(r"[$`]|\{\}")
 
 
 # The options the guard's `git add --dry-run` may take from the command. Any other one may change
@@ -225,8 +227,8 @@ def hook_skip(action: dict, what: str) -> None:
 
 
 def commit_staging(action: dict, args: list[str]) -> list[str]:
-    """What `git commit` stages by itself: the tracked changes with `-a`, the paths it names
-    (with `-i`/`-o` or alone), `UNKNOWN_ADDED` for `--pathspec-from-file`. An option the guard does
+    """What `git commit` stages by itself: the tracked changes with `-a` or `-p`, the paths it names
+    (with `-i`/`-o` or alone), `UNKNOWN_ADDED` for `--pathspec-from-file` and `--interactive`. An option the guard does
     not know blocks (`COMMIT_OPTION_UNKNOWN`), except in a reading the guard guessed (git's
     subcommand an expansion, or git itself one): words git would not take are probably not git's,
     so the options and literal paths it does know are read (a newer git may take the rest)."""
@@ -238,9 +240,12 @@ def commit_staging(action: dict, args: list[str]) -> list[str]:
     found: list[str] = []
     if "pathspec-from-file" in options:
         found.append(UNKNOWN_ADDED)
-    if "all" in options:
+    if "interactive" in options:
+        found.append(UNKNOWN_ADDED)  # `--interactive` may add untracked files too
+    if "all" in options or "patch" in options:
         # plumbing: `git diff` refreshes the index to compare the worktree, which writes it and
-        # runs `post-index-change`; a file touched but unchanged is listed too (it only adds)
+        # runs `post-index-change`; a file touched but unchanged is listed too (it only adds).
+        # `-p` may take any hunk of a tracked change, so it counts what `-a` does
         listed = names(git_output(action, ["diff-files", "--name-only", "-z"]))
         found += listed if listed is not None else [UNKNOWN_ADDED]
     paths = [operand for operand in operands if operand != "--"]
@@ -291,7 +296,8 @@ def check_commit(action: dict, added_before: list[str]) -> None:
     if UNKNOWN_ADDED in added_before:
         raise block(
             "the guard cannot tell what this commit includes: the same command stages paths the "
-            "guard cannot list (a path an expansion names, an add under configuration the guard "
+            "guard cannot list (a path an expansion names or another program fills in, as `find "
+            "-exec git add {} +` and `xargs git add` do, an add under configuration the guard "
             "cannot read, or an add option its dry run does not run, such as `-p`), and local "
             "workflow state files must stay out of commits. Stage named paths, or run `git commit` "
             "as a command of its own."
@@ -325,9 +331,10 @@ def check_commit(action: dict, added_before: list[str]) -> None:
     extra = commit_staging(action, args)
     if UNKNOWN_ADDED in extra:
         raise block(
-            "the guard cannot tell what this commit includes (it names a path an expansion makes, or "
-            "takes paths from a file or stdin with `--pathspec-from-file`), and local workflow state "
-            "files must stay out of commits. Stage named paths, then commit."
+            "the guard cannot tell what this commit includes (it names a path an expansion makes or "
+            "another program fills in, takes paths from a file or stdin with `--pathspec-from-file`, "
+            "or picks them with `--interactive`), and local workflow state files must stay out of "
+            "commits. Stage named paths, then commit."
         )
     staged = names(git_output(action, ["diff", "--cached", "--name-only", "-z"]))
     if staged is None:

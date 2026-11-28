@@ -31,11 +31,11 @@ NEUTRAL = frozenset(
     ls-remote cat-file merge-base check-ignore check-attr check-mailmap check-ref-format for-each-ref show-ref
     show-branch name-rev format-patch diff-tree diff-index diff-files whatchanged range-diff cherry count-objects
     fsck verify-commit verify-tag verify-pack var help version archive bundle request-pull hash-object
-    interpret-trailers stripspace merge-tree difftool rerere pack-refs commit-graph checkout-index fetch gc prune
+    interpret-trailers stripspace merge-tree difftool rerere pack-refs commit-graph checkout-index gc prune
     repack maintenance worktree init clone notes tag clean lfs rm config add stage update-index send-pack
     commit-tree""".split()
 )
-EXPANDED = re.compile(r"[$`]")
+EXPANDED = re.compile(r"[$`]|\{\}")  # an expansion, or a placeholder another program fills (`find -exec ... {}`)
 PATHSPEC_PATTERN = re.compile(r"[*?\[]|^:")  # a glob or pathspec magic (`*.md`, `:(icase)project.md`)
 SUBMODULE_ADD_VALUES = {"-b", "--branch", "--name", "--reference", "--depth"}
 SUBMODULE_ADD_FLAGS = {"-q", "--quiet", "-f", "--force", "--dissociate", "--"}
@@ -162,12 +162,28 @@ def file_checkout(args: list[str]) -> bool:
     return "--" in args and args.index("--") < len(args) - 1
 
 
+def patch_tree_paths(action: dict, operands: list[str]) -> list[str]:
+    """What `checkout -p` or `reset -p` may stage from a tree: the paths it differs in from HEAD
+    (each hunk may be taken), for a tree before `--`, or a first operand that names one (or that
+    an expansion makes); nothing for the index or HEAD itself."""
+    revisions, paths = split_paths(operands)
+    if paths is None:
+        if not operands or not (EXPANDED.search(operands[0]) or resolves(action, operands[0], tree=True)):
+            return []
+        revisions, paths = operands[:1], operands[1:]
+    if not revisions or revisions[0] in {"HEAD", "@"}:
+        return []
+    return tree_paths(action, revisions[0], paths)
+
+
 def checkout_effect(action: dict, args: list[str]) -> Effect:
     branch = N if file_checkout(args) else U  # anything but a file checkout may change the branch
     options, operands, known = read_options("checkout", args)
     if not known:
         return Effect(branch=U, index=U, known=False)
-    if any(name in options for name in ("b", "B", "orphan", "detach", "patch")):
+    if "patch" in options:
+        return Effect(paths=patch_tree_paths(action, operands))  # `checkout -p other`: its hunks staged
+    if any(name in options for name in ("b", "B", "orphan", "detach")):
         return Effect(branch=branch)
     revisions, paths = split_paths(operands)
     if "pathspec-from-file" in options:  # every path of the tree, since the file's are unread
@@ -187,6 +203,8 @@ def reset_effect(action: dict, args: list[str]) -> Effect:
     options, operands, known = read_options("reset", args)
     if not known:
         return Effect(index=U, known=False)
+    if "patch" in options:
+        return Effect(paths=patch_tree_paths(action, operands))  # `reset -p other`: its hunks staged
     revisions, paths = split_paths(operands)
     if "soft" in options:
         rev = revisions[0] if revisions else "HEAD"
@@ -283,6 +301,22 @@ def merge_like(command: str):
     return effect
 
 
+def pull_effect(action: dict, args: list[str]) -> Effect:
+    """A merge (`merge_like`) that, with `--set-upstream`, also changes where a later push goes."""
+    effect = merge_like("pull")(action, args)
+    options, _operands, known = read_options("pull", args)
+    if "set-upstream" in options or not known:
+        effect.destination = U
+    return effect
+
+
+def fetch_effect(_action: dict, args: list[str]) -> Effect:
+    """Neutral, but `--set-upstream` (or an option it does not know) changes where a later push with
+    no refspec goes; nothing else is unknown, so a commit after it stays readable."""
+    options, _operands, known = read_options("fetch", args)
+    return Effect(destination=U if ("set-upstream" in options or not known) else N)
+
+
 def am_effect(_action: dict, args: list[str]) -> Effect:
     options, _operands, known = read_options("am", args)
     return Effect(commits=YES if ("continue" in options or "resolved" in options) else N, known=known)
@@ -364,7 +398,8 @@ READERS = {
     "branch": branch_effect,
     "rebase": rebase_effect,
     "merge": merge_like("merge"),
-    "pull": merge_like("pull"),
+    "pull": pull_effect,
+    "fetch": fetch_effect,
     "cherry-pick": merge_like("cherry-pick"),
     "revert": merge_like("revert"),
     "am": am_effect,

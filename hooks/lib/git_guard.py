@@ -954,32 +954,81 @@ INDEX_UNKNOWN = (
     "cannot follow, so it cannot tell what this commit includes, and local workflow state files must "
     "stay out of commits. Run the commit as a command of its own."
 )
-CONFIG_READS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l", "get", "list", "--get-color", "--get-colorbool"}
-CONFIG_VALUE_OPTIONS = {"-f", "--file", "--blob", "--type", "--default"}
+CONFIG_READS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l", "--get-color", "--get-colorbool"}
+CONFIG_ACTIONS = CONFIG_READS | {"--unset", "--unset-all", "--add", "--replace-all", "--rename-section", "--remove-section", "-e", "--edit"}
+CONFIG_VALUE_OPTIONS = {"-f", "--file", "--blob", "--type", "--default", "--comment", "--value"}
+CONFIG_VERBS = {"get", "list", "set", "unset", "rename-section", "remove-section", "edit"}  # git 2.46's subcommands
+EVERY_KEY = "*"  # `git config --edit`: any key may change
 
 
-def config_write(args: list[str]) -> tuple[str, str | None] | None:
-    """(key, value) a `git config` writes or unsets (value None), or None for a read."""
-    if any(arg in CONFIG_READS for arg in args):
-        return None
-    words: list[str] = []
+def config_writes(args: list[str]) -> list[tuple[str, str | None]]:
+    """What a `git config` writes, as (key, value) pairs (value None for an unset), read by git
+    2.39's grammar and by the subcommands of a newer git (`set`, `unset`, `rename-section`,
+    `remove-section`, `edit`; `get` and `list` read). A verb counts only as the first operand
+    (`git config core.hooksPath get` stores `get`), and one operand alone is a read. A section that
+    is removed or renamed is `SECTION.*` for each name (every key in it changes), and an editor
+    session is `*`."""
+    actions: list[str] = []
+    operands: list[str] = []
     index = 0
     while index < len(args):
         arg = args[index]
-        if arg in CONFIG_VALUE_OPTIONS:
-            index += 2
-            continue
-        if not arg.startswith("-"):
-            words.append(arg)
         index += 1
-    if words[:1] in (["set"], ["unset"]):
-        unset = words[0] == "unset"
-        words = words[1:]
-    else:
-        unset = any(arg in {"--unset", "--unset-all"} for arg in args)
-    if not words:
-        return None
-    return words[0], None if unset or len(words) < 2 else words[1]
+        if arg == "--":
+            operands.extend(args[index:])
+            break
+        if arg in CONFIG_VALUE_OPTIONS:
+            index += 1
+        elif arg in CONFIG_ACTIONS:
+            actions.append(arg)
+        elif not arg.startswith("-"):
+            operands.append(arg)
+    if any(action in CONFIG_READS for action in actions):
+        return []
+    verb = operands.pop(0) if not actions and operands and operands[0] in CONFIG_VERBS else None
+    if verb in {"get", "list"}:
+        return []
+    if verb == "edit" or "-e" in actions or "--edit" in actions:
+        return [(EVERY_KEY, None)]
+    if verb in {"remove-section", "rename-section"} or "--remove-section" in actions or "--rename-section" in actions:
+        return [(section + ".*", None) for section in operands[:2]]
+    if not operands:
+        return []
+    if verb == "unset" or "--unset" in actions or "--unset-all" in actions:
+        return [(operands[0], None)]
+    if verb == "set" or len(operands) >= 2 or actions:
+        return [(operands[0], operands[1] if len(operands) > 1 else "")]
+    return []  # `git config core.hooksPath`: a read
+
+
+def check_config_writes(args: list[str], state: dict) -> None:
+    """The rules on what a `git config` writes (`config_writes`): `core.hooksPath` (and the core
+    section, and an editor session) and an include block, `commit.gpgSign` off (or the commit
+    section) blocks, and a push-destination key or section makes a later push in the command
+    unknown."""
+    for key, value in config_writes(args):
+        lowered = key.lower()
+        section = lowered[:-2] if lowered.endswith(".*") else None
+        if lowered == "core.hookspath" or section == "core" or key == EVERY_KEY:
+            raise block(
+                "this writes core.hooksPath, which changes which hooks every later git command runs "
+                "(the toolkit's hooks are its boundary). Ask the user to change it."
+            )
+        if lowered == "include.path" or (lowered.startswith("includeif.") and lowered.endswith(".path")) or (
+            section is not None and (section == "include" or section.startswith("includeif."))
+        ):
+            raise block(
+                "this makes git read a config file the guard cannot see, which may set core.hooksPath "
+                "or force a push. Ask the user to change it."
+            )
+        if (lowered == "commit.gpgsign" and (value is None or config_value_false(value))) or section == "commit":
+            raise block("turning commit.gpgsign off violates signing rules")
+        if (
+            PUSH_DEST_KEY.match(key)
+            or EXPANSION_WORD.search(key)
+            or (section is not None and (section in {"push", "remote"} or section.startswith(("remote.", "branch.", "push."))))
+        ):
+            state["remote_config"] = True
 
 
 def check_action(action: dict, state: dict, names: frozenset | None) -> None:
@@ -1035,18 +1084,7 @@ def check_subcommand(action: dict, subcommand: str | None, args: list[str], stat
     elif subcommand == "config":
         if any(REMOTE_PUSH_KEY.match(arg) for arg in args):
             state["remote_config"] = True
-        written = config_write(args)
-        if written is not None:
-            key, value = written
-            if key.lower() == "core.hookspath":
-                raise block(
-                    "this writes core.hooksPath, which changes which hooks every later git command runs "
-                    "(the toolkit's hooks are its boundary). Ask the user to change it."
-                )
-            if key.lower() == "commit.gpgsign" and (value is None or config_value_false(value)):
-                raise block("turning commit.gpgsign off violates signing rules")
-            if PUSH_DEST_KEY.match(key) or EXPANSION_WORD.search(key):
-                state["remote_config"] = True
+        check_config_writes(args, state)
     elif subcommand == "remote" and any(arg.startswith("--mirror") for arg in args):
         state["remote_config"] = True
     elif subcommand in {"merge", "am", "rebase", "pull"} and any(

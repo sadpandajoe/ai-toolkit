@@ -37,6 +37,8 @@ GIT_COMMANDS = shell_tokens.GIT_ENTRY_POINTS | {"stage", "send-pack"}
 EXPORTED_NAMES = frozenset(UNREAD_CONFIG_ENV)
 ALLEXPORT = "\x00allexport"
 DECLARING = {"declare", "typeset", "local", "readonly"}
+XARGS_PLACING = ("-I", "-i", "-J", "--replace")  # xargs puts its stdin's words where a marker stands
+STDIN_WORD = "{}"  # the words xargs appends, read as the placeholder `find -exec` fills
 
 
 def subcommand_readings(word: str, shell_vars: dict) -> list[str]:
@@ -508,6 +510,7 @@ def parse_git_actions(
     inherited_alias_map = dict(inherited_aliases or {})
     command_start = True
     wrapped = False  # the command word was reached through a wrapper (`exec`, `sudo`, `nohup`, ...)
+    stdin_words = [False]  # `xargs git add`: xargs ends git's words with its stdin's (`with_stdin`)
     count = len(tokens)
     i = 0
     # the end of the segment each token is in, found once (the readings below ask for it often)
@@ -558,12 +561,17 @@ def parse_git_actions(
 
     maybe_starts = [0]
 
+    def with_stdin(args: list[str]) -> list[str]:
+        """git's words behind `xargs` (without `-I`/`-J`) end with the words it reads from stdin,
+        which the guard cannot see: a placeholder word, as `find -exec ... {}` has (`{}`)."""
+        return args + [STDIN_WORD] if stdin_words[0] else args
+
     def maybe_git(start: int) -> list[dict]:
         """The command at token `start`, whose command word is an expansion the guard cannot
         resolve (`$GIT`, a variable set to what it cannot read), read as git (`maybe_git_words`)."""
         if maybe_starts[0] >= MAYBE_GIT_LIMIT:
             return maybe_git_words([], tokens[start])  # past the cap: counted, nothing read
-        return maybe_git_words(list(tokens[start + 1 : seg_end(start + 1)]), tokens[start])
+        return maybe_git_words(with_stdin(list(tokens[start + 1 : seg_end(start + 1)])), tokens[start])
 
     def substitution_head(start: int) -> list[dict]:
         """`$(which git) push ...`: the lexer splits a `$(...)` in command position into its own
@@ -698,6 +706,7 @@ def parse_git_actions(
         if token in SEPARATORS:
             command_start = True
             wrapped = False
+            stdin_words[0] = False
             flagged[0] = False
             env_assignments = dict(exported_env)
             i += 1
@@ -801,6 +810,10 @@ def parse_git_actions(
             rest = shell_tokens.skip_options(
                 os.path.basename(token), tokens[i + 1 : segment_end], shell_tokens.Effects()
             )
+            if os.path.basename(token) == "xargs" and not any(
+                word.startswith(XARGS_PLACING) for word in tokens[i + 1 : segment_end - len(rest)]
+            ):
+                stdin_words[0] = True  # no `-I {}`/`-J`: the words read from stdin go last
             i = segment_end - len(rest)
             continue
         if command_start and token in {"cd", "pushd", "popd"}:  # the directory model follows it
@@ -985,7 +998,7 @@ def parse_git_actions(
             action = new_action(current_workdir, inherited_alias_map, env_assignments, parens_untrusted, shell_dir())
             action["subcommand"] = dashed[1]
             action["index"] = i
-            action["args"] = git_words(tokens, i, parens_untrusted)[0][1:]
+            action["args"] = with_stdin(git_words(tokens, i, parens_untrusted)[0][1:])
             actions.append(action)
             command_start = False
             i += 1
@@ -1005,7 +1018,7 @@ def parse_git_actions(
             action = new_action(current_workdir, inherited_alias_map, env_assignments, parens_untrusted, shell_dir())
             action["subcommand"] = subcommand
             action["index"] = i
-            action["args"] = args
+            action["args"] = with_stdin(args)
             actions.append(action)
             command_start = False
             i += 1
@@ -1166,7 +1179,7 @@ def parse_git_actions(
                     break
 
                 action["index"] = positions[j]
-                action["args"] = words[j + 1 :]
+                action["args"] = with_stdin(words[j + 1 :])
                 actions.extend(subcommand_value_readings(opt, words[j + 1 :], action))
                 guessed = ("$" in opt or "`" in opt) and shell_var_name(opt) not in shell_vars
                 for subcommand in subcommand_readings(opt, shell_vars):

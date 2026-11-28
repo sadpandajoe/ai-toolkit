@@ -3568,6 +3568,80 @@ class GitGuardHookTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(0, code(command))
 
+    def test_patch_modes_placeholders_config_writes_and_upstreams_are_read(self) -> None:
+        base = Path(tempfile.mkdtemp(dir=self.temporary.name))
+        tracked = self.make_repo(base / "tracked")  # PROJECT.md tracked, with a change
+        (tracked / "PROJECT.md").write_text("state\n")
+        git(tracked, "add", "PROJECT.md")
+        git(tracked, "commit", "-q", "-m", "base")
+        (tracked / "PROJECT.md").write_text("changed\n")
+        other = self.make_repo(base / "other")  # branch `other` has PROJECT.md; the work branch does not
+        (other / "README.md").write_text("x\n")
+        git(other, "add", "README.md")
+        git(other, "commit", "-q", "-m", "base")
+        git(other, "switch", "-q", "-c", "other")
+        (other / "PROJECT.md").write_text("state\n")
+        git(other, "add", "PROJECT.md")
+        git(other, "commit", "-q", "-m", "state")
+        git(other, "switch", "-q", "-c", "work", "main")
+        planned = self.make_repo(base / "planned")  # sub/PLAN.md untracked
+        git(planned, "commit", "-q", "--allow-empty", "-m", "base")
+        (planned / "sub").mkdir()
+        (planned / "sub" / "PLAN.md").write_text("plan\n")
+        (planned / "a.txt").write_text("a\n")
+
+        def code(command: str, cwd: Path) -> int:
+            try:
+                git_guard.evaluate(command, str(cwd), {})
+            except git_guard.Blocked:
+                return 2
+            return 0
+
+        feature = self.feature
+        for command, cwd, expected in (
+            # what a patch mode, a placeholder or xargs stages is read
+            ("find . -name PLAN.md -exec git add {} + ; git commit -m x", planned, 2),
+            ("echo sub/PLAN.md | xargs git add && git commit -m x", planned, 2),
+            ("git ls-files -o | xargs -0 git add && git commit -m x", planned, 2),
+            ("yes | git add -p && git commit -m x", tracked, 2),
+            ("yes | git commit -p -m x", tracked, 2),
+            ("git commit --interactive -m x", tracked, 2),
+            ("yes | git reset -p other && git commit -m x", other, 2),
+            ("yes | git checkout -p other && git commit -m x", other, 2),
+            ("yes | git checkout -p other -- PROJECT.md && git commit -m x", other, 2),
+            ("find . -name '*.txt' -exec git add {} +", planned, 0),
+            ("git ls-files -m | xargs git add", planned, 0),
+            ("git add -p", tracked, 0),
+            ("git commit -p -m x", feature, 0),
+            ("yes | git checkout -p -- README.md && git commit -m x", other, 0),
+            ("yes | git reset -p && git commit -m x", other, 0),
+            # what a `git config` writes, in either grammar
+            ("git config core.hooksPath get && git commit -m x", feature, 2),
+            ("git config core.hooksPath list", feature, 2),
+            ("git config set core.hooksPath /dev/null", feature, 2),
+            ("git config --remove-section core", feature, 2),
+            ("git config --rename-section branch.x branch.feature && git push -f", feature, 2),
+            ("git config include.path /tmp/x.cfg", feature, 2),
+            ("git config includeIf.gitdir:~/.path /tmp/x.cfg", feature, 2),
+            ("git config --edit", feature, 2),
+            ("git config unset commit.gpgSign", feature, 2),
+            ("git config --get core.hooksPath", feature, 0),
+            ("git config get core.hooksPath", feature, 0),
+            ("git config core.hooksPath", feature, 0),
+            ("git config commit.gpgsign", feature, 0),
+            ("git config --list", feature, 0),
+            ("git config --rename-section alias.x alias.y", feature, 0),
+            ("git config user.name x && git commit -m x", feature, 0),
+            # an upstream set by a fetch or pull moves where a later push with no refspec goes
+            ("git pull --set-upstream origin main && git push --force", feature, 2),
+            ("git fetch --set-upstream origin main && git push --force", feature, 2),
+            ("git fetch origin && git push --force-with-lease origin feature", feature, 0),
+            ("git fetch --no-such-option && git commit -m x", feature, 0),
+            ("git pull --rebase && git push", feature, 0),
+        ):
+            with self.subTest(command=command, repo=cwd.name):
+                self.assertEqual(expected, code(command, cwd))
+
     def test_the_guards_queries_never_take_the_commands_inline_config(self) -> None:
         argv, _workdir = guard_base.git_base({"workdir": "/x", "configs": ["core.fsmonitor=touch m", "alias.x=y"]})
         self.assertNotIn("-c", argv)
