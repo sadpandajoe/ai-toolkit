@@ -65,7 +65,13 @@
   cannot see (`HOME=`, `GIT_CONFIG_*`, `env -i`) makes a commit or push block.
   Each of these was allowed before and now blocks or is read:
   - text handed to a shell, read the same way by both walkers: `bash -c -x`,
-    `env -S`, fish and pwsh flags, `trap --`, `flock -c`, `su -c`;
+    env's option clusters (`env -iS 'cmd'`, `-uHOME`), fish's getopt
+    (`fish -c'cmd'`), pwsh's parameters by prefix and in any case (`-Com`,
+    `x pwsh -Command`, `-EncodedCommand`), `trap --`, `flock -c`, `su -c`;
+  - an assignment as bash hands it to git: a prefix on a shell, `eval` or a
+    function call (`HUSKY=0 sh -c 'git commit'`), `declare -x`, `set -a`,
+    and a plain `HOME=/x; git commit` (the session always exports `HOME`);
+    `HUSKY=0` on a merge, am, rebase, pull, cherry-pick or revert;
   - variables, read by every value the command gives them
     (`P=push; P=status true; git $P --force origin main`, `c='gh pr'; $c merge
     12`). A subcommand the guard cannot read (`git $(echo push)`, `git

@@ -261,6 +261,8 @@ def check_committed_index(action: dict, added_before: list[str], seen_only: bool
     args = own_args(action.get("args", []))
     if not seen_only and any(long_option_prefix(arg, "--no-verify", "--no-veri") for arg in args):
         raise block(f"git {action.get('subcommand')} --no-verify skips the hooks the toolkit runs")
+    if not seen_only:
+        hook_skip(action, action.get("subcommand") or "commit")  # `HUSKY=0 git merge --continue`
     staged = names(git_output(action, ["diff", "--cached", "--name-only", "-z"]))
     if staged is None and not seen_only:
         raise block(

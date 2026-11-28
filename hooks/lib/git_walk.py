@@ -19,7 +19,7 @@ import shell_dirs
 import shell_lex
 import shell_payloads
 import shell_values
-from git_rules import BRACES_UNREADABLE, ENV_CLEARED, GIT_UNREADABLE_MAYBE, LATER_GIT_UNREADABLE, SUBCOMMAND_UNREADABLE, UNSET, VALUES_UNREADABLE, unread_config_source
+from git_rules import BRACES_UNREADABLE, ENV_CLEARED, GIT_UNREADABLE_MAYBE, LATER_GIT_UNREADABLE, SUBCOMMAND_UNREADABLE, UNREAD_CONFIG_ENV, UNSET, VALUES_UNREADABLE, unread_config_source
 
 
 SHELL_KEYWORDS = {"if", "then", "do", "else", "elif", "while", "until", "for", "select", "case", "!", "{"}
@@ -31,6 +31,12 @@ MAYBE_GIT_LIMIT = 16  # expansions in one text read as git (`parse_git_actions`'
 GIT_GLOBAL_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--attr-source"}
 STARTS_COMMANDS = {"env", "sudo", "doas", "eval", "command", "builtin", "nohup", "timeout", "nice", "xargs", "exec"}
 GIT_COMMANDS = shell_tokens.GIT_ENTRY_POINTS | {"stage", "send-pack"}
+# A plain assignment exports these: the session's environment always has them, so `HOME=/x; git
+# commit` changes git's HOME (`HUSKY=0; git commit` does not reach git). `ALLEXPORT`, an env marker
+# no query takes, is `set -a` (`set -o allexport`): every later plain assignment is exported.
+EXPORTED_NAMES = frozenset(UNREAD_CONFIG_ENV)
+ALLEXPORT = "\x00allexport"
+DECLARING = {"declare", "typeset", "local", "readonly"}
 
 
 def subcommand_readings(word: str, shell_vars: dict) -> list[str]:
@@ -513,6 +519,11 @@ def parse_git_actions(
     def seg_end(start: int) -> int:
         return ends[start] if start < count else count
 
+    def exported(name: str) -> bool:
+        """Whether a plain assignment of `name` reaches the commands after it: a name the session
+        exports (`EXPORTED_NAMES`), one this command exported, or any under `set -a`."""
+        return name in EXPORTED_NAMES or name in exported_env or ALLEXPORT in exported_env
+
     def shell_dir() -> str | None:
         return current_workdir if shell_workdir is SAME else shell_workdir  # type: ignore[return-value]
 
@@ -695,6 +706,11 @@ def parse_git_actions(
             key, value = token.split("=", 1)
             shell_vars[key] = value
             env_assignments[key] = value
+            after = i + 1
+            while after < count and tokens[after] not in SEPARATORS and ASSIGNMENT.match(tokens[after]):
+                after += 1
+            if (after >= count or tokens[after] in SEPARATORS) and exported(key):
+                exported_env[key] = value  # a statement, not a prefix: it lasts (`HOME=/x; git commit`)
             if value.count("`") % 2:
                 # `` a=`b c` git push``: the value's backtick span runs on past this word; the
                 # words after it are the command, read as one of their own as well
@@ -721,6 +737,35 @@ def parse_git_actions(
             for name in tokens[i + 1 : segment_end]:
                 if not name.startswith("-"):
                     exported_env[UNSET + name] = "1"
+            env_assignments = dict(exported_env)
+            command_start = False
+            i = segment_end
+            continue
+        if command_start and token == "set":
+            # `set -a`, `set -euao pipefail`, `set -o allexport`: later plain assignments are exported
+            words = tokens[i + 1 : seg_end(i + 1)]
+            for index, word in enumerate(words):
+                letters = word[1:] if len(word) > 1 and word[0] in "-+" and not word.startswith("--") else ""
+                if "a" in letters or (letters == "o" and words[index + 1 : index + 2] == ["allexport"]):
+                    for env in (exported_env, env_assignments):
+                        if word[0] == "-":
+                            env[ALLEXPORT] = "1"
+                        else:
+                            env.pop(ALLEXPORT, None)
+        if command_start and token in DECLARING:
+            # `declare -x HOME=/x`, `typeset -gx`: an export; any other `declare NAME=value` is an
+            # assignment, which exports what `exported` says
+            segment_end = segment_end_index(tokens, i + 1)
+            words = tokens[i + 1 : segment_end]
+            exporting = any(len(word) > 1 and word[0] == "-" and "x" in word[1:] for word in words)
+            for word in words:
+                if ASSIGNMENT.match(word):
+                    key, value = word.split("=", 1)
+                    shell_vars[key] = value
+                    if exporting or exported(key):
+                        exported_env[key] = value
+                elif exporting and word in shell_vars:
+                    exported_env[word] = shell_vars[word]
             env_assignments = dict(exported_env)
             command_start = False
             i = segment_end
@@ -811,12 +856,12 @@ def parse_git_actions(
                         positional = tokens[command_index + 1 : segment_end]
                         split = positional_split(shell_tokens_or_empty(picked), positional[1:])
                         if split is not None:
-                            actions.extend(recurse(split, current_workdir, dict(exported_env), None))
+                            actions.extend(recurse(split, current_workdir, dict(env_assignments), None))
                         actions.extend(
                             recurse(
                                 expand_shell_payload(tokens[command_index], positional),
                                 current_workdir,
-                                dict(exported_env),
+                                dict(env_assignments),
                                 None,  # the outer shell may have expanded a `$(...)` in the payload
                             )
                         )
@@ -826,11 +871,11 @@ def parse_git_actions(
             if script is not None and script[0] != picked:
                 # bash's own reading of its options (`bash -c -x 'cmd'`), and fish's and pwsh's text
                 actions.extend(
-                    recurse(expand_shell_payload(script[0], script[1]), current_workdir, dict(exported_env), None)
+                    recurse(expand_shell_payload(script[0], script[1]), current_workdir, dict(env_assignments), None)
                 )
                 split = positional_split(shell_tokens_or_empty(script[0]), script[1][1:])
                 if split is not None:
-                    actions.extend(recurse(split, current_workdir, dict(exported_env), None))
+                    actions.extend(recurse(split, current_workdir, dict(env_assignments), None))
             command_start = False
             i = segment_end
             continue
@@ -838,7 +883,7 @@ def parse_git_actions(
             segment_end = segment_end_index(tokens, i + 1)
             eval_parts = tokens[i + 1 : segment_end]
             payload = eval_parts[0] if len(eval_parts) == 1 else " ".join(shlex.quote(part) for part in eval_parts)
-            actions.extend(recurse(shell_tokens_or_empty(payload), current_workdir, dict(exported_env), None))
+            actions.extend(recurse(shell_tokens_or_empty(payload), current_workdir, dict(env_assignments), None))
             command_start = False
             i = segment_end
             continue
@@ -877,44 +922,31 @@ def parse_git_actions(
                     child_env[key] = value
                     j += 1
                     continue
-                if env_token in {"-i", "-", "--ignore-environment"}:
-                    child_env = {ENV_CLEARED: "1"}  # git then reads no HOME config
-                    j += 1
-                    continue
-                if env_token in {"-0", "--null"}:
-                    child_env = {}
-                    j += 1
-                    continue
-                if env_token in {"-u", "--unset", "-C", "--chdir", "-P", "-a", "--argv0"}:  # (`-P`, `-a`: a value)
-                    if env_token in {"-C", "--chdir"} and j + 1 < segment_end:
-                        env_workdir = shell_tokens.hop_dir(env_workdir, tokens[j + 1], model.variables_at(i))
-                    elif j + 1 < segment_end:
-                        child_env.pop(tokens[j + 1], None)
-                        if env_token in {"-u", "--unset"}:
-                            child_env[UNSET + tokens[j + 1]] = "1"
-                    j += 2
-                    continue
-                if env_token.startswith("--chdir="):
-                    env_workdir = shell_tokens.hop_dir(env_workdir, env_token.split("=", 1)[1], model.variables_at(i))
-                    j += 1
-                    continue
-                option = shell_tokens.env_option(env_token, tokens[j:segment_end]) if env_token.startswith("-") else None
-                if option is not None and option[0] == "split":
-                    # `env -S 'git push --force origin main'`: the string is split into the command
-                    split = option[1].replace("\\_", " ")
-                    words = [shlex.quote(word) for word in tokens[j + option[2] : segment_end]]
-                    actions.extend(recurse(shell_tokens_or_empty(" ".join([split] + words)), env_workdir, child_env, shell_dir()))
+                read = shell_payloads.env_word(tokens[j:segment_end], 0)  # `-iS 'cmd'`, `-uHOME`, `--un=HOME`
+                if read is None:
+                    break
+                options, used = read
+                split = None
+                for letter, value in options:
+                    if letter == "i":
+                        child_env = {ENV_CLEARED: "1"}  # git then reads no HOME config
+                    elif letter == "u":
+                        child_env.pop(value, None)
+                        child_env[UNSET + value] = "1"
+                    elif letter == "C":
+                        env_workdir = shell_tokens.hop_dir(env_workdir, value, model.variables_at(i))
+                    elif letter == "S":
+                        split = value
+                        break
+                if split is not None:
+                    # `env -S 'git push --force origin main'`: the string is split into env's words
+                    # (more options, assignments, then the command)
+                    words = [shlex.quote(word) for word in tokens[j + used : segment_end]]
+                    text = " ".join(["env", split.replace("\\_", " ")] + words)
+                    actions.extend(recurse(shell_tokens_or_empty(text), env_workdir, child_env, shell_dir()))
                     j = segment_end
                     break
-                if env_token.startswith("--unset="):
-                    child_env.pop(env_token.split("=", 1)[1], None)
-                    child_env[UNSET + env_token.split("=", 1)[1]] = "1"
-                    j += 1
-                    continue
-                if env_token.startswith("-"):
-                    j += 1
-                    continue
-                break
+                j += used
             if j < segment_end:
                 actions.extend(recurse(tokens[j:segment_end], env_workdir, child_env, shell_dir()))
             command_start = False
@@ -1000,10 +1032,11 @@ def parse_git_actions(
             segment_end = segment_end_index(tokens, i + 1)
             positional = tokens[i + 1 : segment_end]
             function_tokens = expand_positional_tokens(shell_functions[token], positional)
-            actions.extend(recurse(function_tokens, current_workdir, dict(exported_env)))
+            # (a prefix assignment is in the function's environment: `HUSKY=0 f`)
+            actions.extend(recurse(function_tokens, current_workdir, dict(env_assignments)))
             split = positional_split(shell_functions[token], positional)
             if split is not None:
-                actions.extend(recurse(split, current_workdir, dict(exported_env)))
+                actions.extend(recurse(split, current_workdir, dict(env_assignments)))
             command_start = False
             i = segment_end
             continue

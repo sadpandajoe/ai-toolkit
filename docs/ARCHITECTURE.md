@@ -256,11 +256,15 @@ checks nothing is visible in the record. Its known limits:
   forced push (`for w in git push --force ...`, `ssh host git push --force
   origin main`, `docker exec app git push ...`). git nested more than 8 levels
   deep blocks. The text handed to a shell is read the same way in both walkers
-  (`shell_payloads`): bash's option grammar (`bash -c -x 'cmd'`), `env -S`,
-  fish's and pwsh's flags, `trap -- 'cmd'`, and a later `-c` or `--command`
-  behind a command that is not a printing one, git or gh (`flock -c`, `su -c`,
-  `script -c`, `$SHELL -c`); past 8 such strings, one that names git or gh
-  blocks;
+  (`shell_payloads`): bash's option grammar (`bash -c -x 'cmd'`), env's getopt
+  clusters (`env -iS 'cmd'`, `-uHOME`, `--sp=cmd`), fish's getopt (`-c'cmd'`,
+  `-ic`, `--comm`, `-C`), pwsh's parameters case-insensitively and by prefix
+  (`-Command`, `-Com`, `-c` with every later word joined, `-cwa`,
+  `-EncodedCommand` decoded, and Windows PowerShell's first plain word),
+  `trap -- 'cmd'`, and a later `-c` or `--command`, or a later fish or pwsh with
+  its own words, behind a command that is not a printing one, git or gh (`flock
+  -c`, `su -c`, `script -c`, `$SHELL -c`, `x pwsh -Command`); past 8 such
+  strings, one that names git or gh blocks;
 - what git changes on the way to a later push or commit is read from one table
   of what is neutral (`git_effects`, with git 2.39's options in `git_options`):
   each subcommand's effect on the branch, the index, where a push with no
@@ -281,7 +285,8 @@ checks nothing is visible in the record. Its known limits:
   -u` make the destination of a later forced push with no refspec unknown. A
   `git config` write or unset of `core.hooksPath`, `commit.gpgSign` turned off,
   and `core.hooksPath` inline on any git command block; so do `pull
-  --no-verify`, `am -n`, and `HUSKY=0` or `SKIP=...` on a commit or push. A
+  --no-verify`, `am -n`, and `HUSKY=0` or `SKIP=...` on a commit, a push, or a
+  merge, `am`, rebase, pull, cherry-pick or revert. A
   push is forced by its configuration too: `-c remote.<r>.push=...main` (`+`
   or, on a forced push, not), `-c remote.<r>.mirror=true`, `push.default=
   matching`, an inline push key with a value the guard cannot read, or a `git
@@ -312,9 +317,14 @@ checks nothing is visible in the record. Its known limits:
   is unknown: a commit or push with `HOME=`, `XDG_CONFIG_HOME=`,
   `GIT_CONFIG_GLOBAL=`/`SYSTEM`/`NOSYSTEM`/`PARAMETERS`, `env -i` or an unset
   HOME blocks; an add under one, or with an inline key that may change what it
-  lists (`-c core.excludesFile=`), stages unknown paths. A repository's own
-  filter drivers still run in the guard's `git add --dry-run`, as in the add
-  itself;
+  lists (`-c core.excludesFile=`), stages unknown paths. An assignment reaches
+  git as bash passes it on: a prefix on a shell, `eval` or a function call is
+  in what they run (`HUSKY=0 sh -c 'git commit'`), `export`, `declare -x`,
+  `typeset -x` and `set -a` export it, and a plain assignment of a name the
+  session always exports (`HOME` and the other variables above) holds for every
+  later command (`HOME=/x; git commit`); `HUSKY=0; git commit` does not reach
+  git. A repository's own filter drivers still run in the guard's `git add
+  --dry-run`, as in the add itself;
 - the model misses element and nameref assignments: `S[0]=x A=M` as one
   segment, `declare -n R=S; R=M`, `S[a[0]]=M` and `declare 'S[0]=M'`;
 - the directory a `gh pr create` runs in comes from `shell_dirs`' static

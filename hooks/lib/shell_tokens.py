@@ -125,7 +125,7 @@ from shell_lex import (
     opens_substitution, tokenize, unquoted, words_in_order,
 )
 from shell_dirs import DirectoryModel, PIPES, hop_dir, unresolved_dir
-from shell_payloads import PWSH, flag_payloads, is_posix_shell, shell_script, trap_action
+from shell_payloads import PWSH, env_word, flag_payloads, is_posix_shell, shell_script, trap_action
 from shell_values import assigned_values, plain_variable
 
 # Re-exported: the git guard's modules, hooks/pre-push-validate.sh and the tests read these names through this module.
@@ -209,18 +209,6 @@ INERT_HEADS = {
 NO_RESCAN_HEADS = INERT_HEADS | {"gh", "git"}
 
 
-def env_option(arg: str, rest: list[str]) -> tuple[str, str, int] | None:
-    """`env -C dir` / `env -S string` in every spelling: (key, value, tokens used)."""
-    for short, long_, key in (("-C", "--chdir", "chdir"), ("-S", "--split-string", "split")):
-        if arg in (short, long_):
-            return key, rest[1] if len(rest) > 1 else "", 2
-        if arg.startswith(long_ + "="):
-            return key, arg[len(long_) + 1 :], 1
-        if arg.startswith(short) and len(arg) > 2:
-            return key, arg[2:], 1
-    return None
-
-
 @dataclass
 class Effects:
     """What the prefixes of one command set up for it."""
@@ -236,18 +224,21 @@ def skip_options(wrapper: str, rest: list[str], effects: Effects, *, scan: bool 
     valued = WRAPPER_VALUE_FLAGS.get(wrapper, set())
     while rest:
         arg = rest[0]
-        option = env_option(arg, rest) if wrapper == "env" and arg.startswith("-") else None
+        # env's options by its getopt grammar (`-iS 'cmd'`, `-uHOME`, `--chdir=D`: `env_word`)
+        read = env_word(rest, 0) if wrapper == "env" else None
         if is_assignment(arg, include_append=scan):
             name, _, value = arg.partition("=")
             effects.assignments[name] = value
             rest = rest[1:]
-        elif option:
+        elif read is not None:
             effects.wrapped = True
-            if option[0] == "chdir":
-                effects.chdir.append(option[1])
-            else:
-                effects.split = option[1]
-            rest = rest[option[2] :]
+            rest = rest[read[1] :]
+            for letter, value in read[0]:
+                if letter == "C":
+                    effects.chdir.append(value)
+                elif letter == "S":
+                    effects.split = value  # the rest stays: env reads the string's words, then these
+                    return rest
         elif arg.startswith("-") and arg != "-":
             effects.wrapped = True  # past an option, the head may be its value (`exec -a echo ...`)
             rest = rest[2:] if arg in valued else rest[1:]

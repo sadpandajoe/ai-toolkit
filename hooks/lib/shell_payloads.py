@@ -2,24 +2,158 @@
 and `git_walk.parse_git_actions`), each in addition to what it reads itself:
 
 - `shell_script`: the script a shell takes from its own words, by bash's option grammar (`bash -c
-  -x 'cmd'` runs `cmd`: `-c` makes the first word that is no option the script), and the text
-  fish (`-c`, `--command`, `-C`, `--init-command`) and pwsh (`-c`, `-Command`) are given;
+  -x 'cmd'` runs `cmd`: `-c` makes the first word that is no option the script), fish's getopt
+  (`-c 'cmd'`, `-c'cmd'`, `-ic`, `--comm=cmd`, `-C`/`--init-command`) and pwsh's parameters
+  (case-insensitive and by prefix: `-Command`, `-Com`, `-c`, every later word joined as the
+  command; `-CommandWithArgs`/`-cwa`; `-EncodedCommand`/`-e`/`-ec`, decoded; Windows PowerShell's
+  first plain word is a command too);
+- `env_word`: the options in one of env's words by its getopt grammar (`-iS 'cmd'`, `-uHOME`,
+  `--unset=HOME`, `--sp=cmd`);
 - `trap_action`: the command a `trap` runs later (`trap -- 'cmd' EXIT`);
 - `flag_payloads`: behind a command the guard does not know, the string after a later `-c`
-  cluster or `--command` (`flock /tmp/x -c 'cmd'`, `su -c 'cmd'`, `script -c 'cmd'`).
+  cluster or `--command` (`flock /tmp/x -c 'cmd'`, `su -c 'cmd'`, `script -c 'cmd'`), and the text
+  a later shell's own words give it (`x pwsh -Command 'cmd'`, `x fish -c'cmd'`).
 
 It imports only `shell_lex`, so `shell_tokens` and `git_walk` can both import it.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
+
 from shell_lex import SHELL_NAME, SHELLS, WORD_GH, WORD_GIT, head_name
 
 SHELL_VALUE_LONG = {"--rcfile", "--init-file"}  # bash's long options that take a value
-FISH_TEXT = {"-c", "--command", "-C", "--init-command"}
 PWSH = {"pwsh", "powershell", "pwsh.exe", "powershell.exe"}
-PWSH_TEXT = {"-c", "-command", "-commandwithargs", "-cwa"}
+WINDOWS_POWERSHELL = {"powershell", "powershell.exe"}  # a first plain word is `-Command`'s (pwsh's is a `-File`)
 FLAG_PAYLOAD_LIMIT = 8  # later `-c`/`--command` words read per command
+
+# fish 3's getopt: short options that take a value (`c` and `C` a command), and its long options
+# (a unique prefix is enough, as getopt_long reads them): "text" names a command, "value" takes one.
+FISH_SHORT_VALUE = frozenset("cCpdfDo")
+FISH_LONG = {
+    "command": "text", "init-command": "text", "debug": "value", "debug-output": "value",
+    "debug-stack-frames": "value", "features": "value", "profile": "value", "profile-startup": "value",
+    "help": "flag", "interactive": "flag", "login": "flag", "no-config": "flag", "no-execute": "flag",
+    "print-rusage-self": "flag", "print-debug-categories": "flag", "private": "flag", "version": "flag",
+}
+# pwsh's parameters that take a value, as the shortest prefixes it accepts (`-wd`, `-ex`)
+PWSH_VALUE = ("configurationfile", "config", "custompipename", "ex", "ep", "in", "if", "o", "of", "settings", "w", "wd", "wo", "encodeda", "ea")
+
+# env's getopt (GNU and BSD): letters that take a value (the rest of the word, else the next word);
+# every other letter is a flag (`-0`, `-i`, `-v`). Long options by unique prefix (getopt_long).
+ENV_VALUE = frozenset("uCSPa")
+ENV_LONG = {
+    "ignore-environment": "i", "null": "0", "debug": "v", "unset": "u", "chdir": "C", "split-string": "S",
+    "argv0": "a", "block-signal": "", "default-signal": "", "ignore-signal": "", "list-signal-handling": "",
+    "help": "", "version": "",
+}
+
+
+def unique_long(name: str, longs) -> str | None:
+    """The long option `name` is, exactly or as the one option it is a prefix of (getopt_long)."""
+    if name in longs:
+        return name
+    found = [option for option in longs if option.startswith(name)]
+    return found[0] if len(found) == 1 else None
+
+
+def env_word(words: list[str], index: int) -> tuple[list[tuple[str, str]], int] | None:
+    """The options env reads in `words[index]`, as (letter, value) pairs in order, and how many words
+    they take; None for a word that is no option. `-iS 'cmd'` is `[("i", ""), ("S", "cmd")]`, 2;
+    `-uHOME` is `[("u", "HOME")]`, 1; `-` is `-i`; `--unset=HOME` and `--un HOME` are `-u`. A `--`
+    or a long option env does not have takes its word and reads as nothing."""
+    word = words[index]
+    following = words[index + 1] if index + 1 < len(words) else ""
+    if word == "-":
+        return [("i", "")], 1
+    if word == "--":
+        return [], 1
+    if word.startswith("--"):
+        name, equals, value = word[2:].partition("=")
+        option = unique_long(name, ENV_LONG)
+        if option is None:
+            return [], 1
+        letter = ENV_LONG[option]
+        if letter in ENV_VALUE and letter and not equals:
+            return [(letter, following)], 2
+        return ([(letter, value)] if letter else []), 1
+    if not word.startswith("-") or len(word) < 2:
+        return None
+    found: list[tuple[str, str]] = []
+    for position, letter in enumerate(word[1:], 1):
+        if letter in ENV_VALUE:
+            rest = word[position + 1 :]
+            return found + [(letter, rest or following)], 1 if rest else 2
+        found.append((letter, ""))
+    return found, 1
+
+
+def fish_text(rest: list[str]) -> str | None:
+    """The commands fish's own words give it (`-c`, `-C`, each one, in order), or None."""
+    texts: list[str] = []
+    index = 0
+    while index < len(rest):
+        word = rest[index]
+        index += 1
+        if word == "--" or not word.startswith("-") or word == "-":
+            break  # a script file and its arguments
+        if word.startswith("--"):
+            name, equals, value = word[2:].partition("=")
+            option = unique_long(name, FISH_LONG)
+            kind = FISH_LONG.get(option or "", "flag")
+            if kind != "flag" and not equals:
+                value = rest[index] if index < len(rest) else ""
+                index += 1
+            if kind == "text":
+                texts.append(value)
+            continue
+        for position, letter in enumerate(word[1:], 1):
+            if letter in FISH_SHORT_VALUE:
+                value = word[position + 1 :]
+                if not value:
+                    value = rest[index] if index < len(rest) else ""
+                    index += 1
+                if letter in "cC":
+                    texts.append(value)
+                break
+    return "\n".join(texts) if texts else None
+
+
+def decoded_command(text: str) -> str:
+    """pwsh's `-EncodedCommand` text: base64 of UTF-16LE; the text itself when it does not decode."""
+    try:
+        return base64.b64decode(text + "=" * (-len(text) % 4), validate=False).decode("utf-16-le")
+    except (binascii.Error, UnicodeDecodeError, ValueError):
+        return text
+
+
+def pwsh_text(name: str, rest: list[str]) -> str | None:
+    """The command pwsh's own words give it, or None (a `-File` script, or none). Parameters are
+    read case-insensitively and by prefix, so anything that may be `-Command` is."""
+    index = 0
+    while index < len(rest):
+        word = rest[index]
+        index += 1
+        if not word.startswith("-") or word == "-":
+            if name in WINDOWS_POWERSHELL:
+                return " ".join(rest[index - 1 :])  # Windows PowerShell: the words are `-Command`'s
+            return None  # pwsh: a script file
+        parameter = word.lstrip("-").lower()
+        if not parameter:
+            continue
+        if "command".startswith(parameter):
+            return " ".join(rest[index:])  # every later word is the command
+        if "commandwithargs".startswith(parameter) or parameter == "cwa":
+            return rest[index] if index < len(rest) else None
+        if "encodedcommand".startswith(parameter) or parameter == "ec":
+            return decoded_command(rest[index]) if index < len(rest) else None
+        if "file".startswith(parameter):
+            return None
+        if any(full.startswith(parameter) or parameter.startswith(full) for full in PWSH_VALUE):
+            index += 1
+    return None
 
 
 def is_posix_shell(word: str) -> bool:
@@ -38,17 +172,12 @@ def shell_script(argv: list[str]) -> tuple[str, list[str]] | None:
         return None
     name = head_name(argv[0])
     rest = argv[1:]
-    if name == "fish" or name in PWSH:
-        for index, word in enumerate(rest):
-            if name == "fish":
-                if word in FISH_TEXT and index + 1 < len(rest):
-                    return rest[index + 1], rest[index + 2 :]
-                for long in ("--command=", "--init-command="):
-                    if word.startswith(long):
-                        return word[len(long) :], rest[index + 1 :]
-            elif word.lower() in PWSH_TEXT and index + 1 < len(rest):
-                return rest[index + 1], rest[index + 2 :]
-        return None
+    if name == "fish":
+        text = fish_text(rest)
+        return (text, []) if text is not None else None
+    if name in PWSH:
+        text = pwsh_text(name, rest)
+        return (text, []) if text is not None else None
     if not is_posix_shell(argv[0]):
         return None
     command_flag = False
@@ -100,7 +229,8 @@ def is_command_flag(word: str) -> bool:
 
 def flag_payloads(words: list[str]) -> list[str] | None:
     """The strings after each later `-c` cluster or `--command` among `words` (the words after a
-    head the guard does not know). Past `FLAG_PAYLOAD_LIMIT` of them, None (the command is
+    head the guard does not know), and the text a later shell's own words give it (`x pwsh
+    -Command 'cmd'`, `x fish -c'cmd'`). Past `FLAG_PAYLOAD_LIMIT` of them, None (the command is
     unreadable) when one of the rest mentions git or gh, else the first ones."""
     found: list[str] = []
     for index, word in enumerate(words):
@@ -111,6 +241,10 @@ def flag_payloads(words: list[str]) -> list[str] | None:
             following = following[1:] if following[:1] == ["--"] else following
             if following:
                 found.append(following[0])
+        if head_name(word) == "fish" or head_name(word) in PWSH:
+            script = shell_script(words[index:])
+            if script is not None and script[0] not in found:
+                found.append(script[0])
     if len(found) > FLAG_PAYLOAD_LIMIT:
         if any(WORD_GIT.search(text) or WORD_GH.search(text) for text in found[FLAG_PAYLOAD_LIMIT:]):
             return None

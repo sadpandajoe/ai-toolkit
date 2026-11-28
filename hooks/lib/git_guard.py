@@ -263,7 +263,7 @@ import shell_values
 import verify_record
 from guard_base import Blocked, block, is_git_executable
 import git_effects
-from git_rules import PUSH_DEST_KEY, check_commit, check_committed_index, check_push, check_speculative, config_value_false, short_commit_option_has_no_verify, is_protected_path, long_option_prefix, own_args, paths_added, update_index_paths
+from git_rules import PUSH_DEST_KEY, check_commit, check_committed_index, check_push, check_speculative, config_value_false, hook_skip, short_commit_option_has_no_verify, is_protected_path, long_option_prefix, own_args, paths_added, update_index_paths
 from gh_text import COMMAND_SEPARATOR, push_marker, unresolved_gated, unseen_git, untrusted_pieces, untrusted_text_verbs
 from git_walk import GIT_GLOBAL_VALUE, expand_configured_alias, git_command_names, has_unsafe_git_substitution, parse_git_actions
 
@@ -1055,10 +1055,13 @@ def check_subcommand(action: dict, subcommand: str | None, args: list[str], stat
         raise block(f"git {subcommand} --no-verify skips the hooks the toolkit runs")
     elif subcommand == "am" and any(short_commit_option_has_no_verify(arg) for arg in args):
         raise block("git am -n skips the hooks the toolkit runs")
+    if subcommand in HOOKED_SUBCOMMANDS:
+        hook_skip(action, subcommand)  # `HUSKY=0 git merge x`: the commit it makes skips the hooks
 
+HOOKED_SUBCOMMANDS = {"merge", "am", "rebase", "pull", "cherry-pick", "revert"}  # they commit, so hooks run
 CHECKED_SUBCOMMANDS = {
     "commit", "push", "add", "stage", "update-index", "send-pack", "checkout", "switch", "config",
-    "remote", "merge", "am", "rebase", "pull",
+    "remote", "merge", "am", "rebase", "pull", "cherry-pick", "revert",
 }
 REMOTE_PUSH_KEY = re.compile(r"(?i)remote\..+\.(?:push|mirror)$|push\.")
 EXPANSION_WORD = re.compile(r"[$`]")

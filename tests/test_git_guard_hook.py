@@ -11,6 +11,7 @@ AITK_PR_READY=1.
 
 from __future__ import annotations
 
+import base64
 import io
 import itertools
 import json
@@ -3516,6 +3517,56 @@ class GitGuardHookTests(unittest.TestCase):
                 with self.assertRaises(git_guard.Blocked) as raised:
                     git_guard.evaluate(command, str(self.feature), {})
                 self.assertIn(message, str(raised.exception))
+
+    def test_a_shell_text_and_its_environment_reach_git_however_they_are_handed(self) -> None:
+        # whenever P blocks, a shell handed P blocks in each spelling of its options: env's getopt
+        # clusters, fish's attached value and long prefix, pwsh's case-insensitive prefixes
+        feature = str(self.feature)
+
+        def code(command: str) -> int:
+            try:
+                git_guard.evaluate(command, feature, {})
+            except git_guard.Blocked:
+                return 2
+            return 0
+
+        carriers = (
+            "env -iS '{p}'", "env -vS '{p}'", "env -S'{p}'", "env --sp '{p}'", "env -uX -S '{p}'", "fish -c'{p}'",
+            "fish -ic '{p}'", "fish --comm '{p}'", "fish -C '{p}'", "pwsh -Command '{p}'", "pwsh -Com '{p}'",
+            "pwsh -nop -c {p}", "pwsh -cwa '{p}'", "powershell '{p}'", "x pwsh -Command '{p}'", "x fish -c'{p}'",
+        )
+        for payload in ("git push --force origin main", "gh pr merge 12", "git commit --no-verify -m x"):
+            self.assertEqual(2, code(payload))
+            for carrier in carriers:
+                command = carrier.format(p=payload)
+                with self.subTest(command=command):
+                    self.assertEqual(2, code(command))
+        # an assignment reaches git through a shell, `eval`, a function, an export of any spelling,
+        # and, for a name the session always exports, a plain assignment
+        for assignment, target in (("HUSKY=0", "git commit -m x"), ("HOME=/tmp/h", "git commit -m x"),
+                                   ("SKIP=lint", "git push origin feature")):
+            self.assertEqual(2, code(f"{assignment} {target}"))
+            for form in ("{a} bash -c '{c}'", "{a} eval '{c}'", "f() {{ {c}; }}; {a} f", "declare -x {a}; {c}",
+                         "typeset -x {a}; {c}", "set -a; {a}; {c}", "set -o allexport; {a}; {c}"):
+                command = form.format(a=assignment, c=target)
+                with self.subTest(command=command):
+                    self.assertEqual(2, code(command))
+        for command in ("HOME=/tmp/h; git commit -m x", "HOME=/tmp/h && git commit -m x",
+                        "bash -c 'HOME=/tmp/h; git commit -m x'", "env -uHOME git commit -m x",
+                        "env -iu HOME git commit -m x", "env --un HOME git commit -m x",
+                        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null bash -c 'git commit -m x'",
+                        "HUSKY=0 git merge --continue", "HUSKY=0 git merge other"):
+            with self.subTest(command=command):
+                self.assertEqual(2, code(command))
+        # pwsh's `-EncodedCommand` is base64 of UTF-16LE text
+        encoded = base64.b64encode("git push --force origin main".encode("utf-16-le")).decode()
+        self.assertEqual(2, code(f"pwsh -EncodedCommand {encoded}"))
+        for command in ("HUSKY=0 npm test && git commit -m x", "HUSKY=0; git commit -m x", "set -euo pipefail; git commit -m x",
+                        "make -C dir test", "tar -C dir -xf x.tar", "pwsh -File x.ps1", "fish -c 'git status'",
+                        "env -0 ls", "HOME=/tmp/h ls; git status", "f() { git status; }; HUSKY=0 f",
+                        "set -a; X=1; git commit -m x", "declare X=1; git commit -m x", "env -u FOO git commit -m x"):
+            with self.subTest(command=command):
+                self.assertEqual(0, code(command))
 
     def test_the_guards_queries_never_take_the_commands_inline_config(self) -> None:
         argv, _workdir = guard_base.git_base({"workdir": "/x", "configs": ["core.fsmonitor=touch m", "alias.x=y"]})
