@@ -64,9 +64,10 @@ destination with a `*` counts as main. `--mirror` blocks. A `sh -c`, `bash -c` o
 payload does not know the outer shell's directory, so `$(git branch --show-current)` inside one
 is never resolved.
 
-Known limits (a tripwire, not a shell sandbox): a word from the session environment that
-expands to a push option (`git push origin main $F`, `git push $F origin main`; one the command
-sets is read by its values, so `F=--force; git push origin main $F` blocks), a git alias defined
+Known limits (a tripwire, not a shell sandbox): a word from the session environment that is a
+whole push option (`git push origin main $F`, `git push $F origin main`; glued to text it is read
+empty, so `git push origin main ${X}--force` blocks, and a word the command makes is read by its
+values or blocks: `F=--force; git push origin main $F`, `$(echo --force)`), a git alias defined
 in a file the hook cannot read, `gh api` writes other than merging, readying or opening a PR,
 and programs that run git themselves are not seen. Directory changes follow `shell_tokens`' rules (`cd`, `pushd`, `git -C`,
 `env -C`): `cd -`, `popd`, a bare `pushd`, a target the shell expands, a `cd` that may

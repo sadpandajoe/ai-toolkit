@@ -10,6 +10,7 @@ import re
 import shell_tokens
 from shell_dirs import UNKNOWN_PATH
 from shell_lex import brace_expand, residues
+from shell_values import unread_reference
 import git_effects
 from guard_base import Blocked, SEPARATORS, block, config_pair, git_output, names
 
@@ -368,6 +369,34 @@ PUSH_BRANCH_UNREADABLE = (
 
 EXPANSION = re.compile(r"[$`]")
 MAIN_REF = re.compile(r"(?:refs/)?(?:heads/)?(?:main|master)")
+SUBSTITUTION = re.compile(r"\$\(|`")
+PUSH_WORD_UNREADABLE = (
+    "the guard cannot read the push word `{word}` ({why}), so it may force the push or name "
+    "main/master, and force-pushing or deleting main/master is not allowed. Write the push's words "
+    "literally (run what makes them first)."
+)
+
+
+def unread_push_word(action: dict, args: list[str]) -> tuple[str, str] | None:
+    """(word, why) for the first word of a push that may come out as any word, or None: a
+    placeholder another program fills in (`find -exec`, `xargs`), a command substitution other than
+    the current branch (`$(echo --force)`; `$(git branch --show-current)` prints a branch), or a
+    value the command makes that the guard cannot read (`shell_values.unread_reference`)."""
+    values = action.get("values") or {}
+    for word in args:
+        rest = word
+        for form in shell_tokens.CURRENT_BRANCH_SUBSTITUTIONS:
+            rest = rest.replace(form, "")
+        # (git's words hold a `$(...)` as `${}`, `shell_tokens.SUBSTITUTION_WORD`)
+        shown = word.replace(shell_tokens.SUBSTITUTION_WORD, "$(...)")
+        if SUBSTITUTION.search(rest) or shell_tokens.SUBSTITUTION_WORD in rest:
+            return shown, "a command substitution, whose output may be any word"
+        if "{}" in word:
+            return word, "a placeholder another program fills in, as `find -exec`, `xargs -I{}` and `xargs` do"
+        why = unread_reference(word, values)
+        if why:
+            return shown, why
+    return None
 
 
 # `git push -h` of git 2.39: each long option and how it takes its value ("flag": none,
@@ -574,6 +603,9 @@ def check_push(action: dict) -> None:
     config_source = unread_config_source(action)
     if config_source:
         raise block(CONFIG_SOURCE.format(source=config_source, what="push"))
+    unread = unread_push_word(action, args)
+    if unread:
+        raise block(PUSH_WORD_UNREADABLE.format(word=unread[0], why=unread[1]))
     # the same command switched branches first (`git checkout main && git push -f origin HEAD`):
     # the branch read now is not the one the push will see
     branch_output = None if action.get("branch_unknown") else git_output(action, ["branch", "--show-current"])
@@ -644,12 +676,6 @@ def check_push(action: dict) -> None:
                 "the guard cannot read which branch this push updates (its destination "
                 f"`{dest}` is expanded by the shell), and force-pushing or deleting main/master "
                 "is not allowed. Name the branch (`git push --force origin <branch>`)."
-            )
-        elif "{}" in dest and (push_force or delete_push or deleting_ref):
-            raise block(
-                "the guard cannot read which branch this push updates (its destination "
-                f"`{dest}` is filled in by the command that runs it, as `find -exec` and `xargs -I{{}}` "
-                "do), and force-pushing or deleting main/master is not allowed. Name the branch."
             )
         if MAIN_REF.fullmatch(dest or "") or "*" in dest:  # a glob may be main
             dest_main = True

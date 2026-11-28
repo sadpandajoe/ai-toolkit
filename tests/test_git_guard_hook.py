@@ -3502,7 +3502,8 @@ class GitGuardHookTests(unittest.TestCase):
                 # a placeholder another program fills is no branch the guard can read
                 ("xargs -I{{}} git push --force origin {{}} <<< main", self.feature, 2),
                 ("find . -maxdepth 0 -exec git push --force origin {{}} \\;", self.feature, 2),
-                ("xargs -I{{}} git push origin {{}} <<< feature", self.feature, 0),
+                # unforced too: the word xargs fills in may be `+main` (`unread_push_word`)
+                ("xargs -I{{}} git push origin {{}} <<< feature", self.feature, 2),
                 # options or `--` first make a stash a push
                 ("git stash -m wip && git commit -m x", self.feature, 0),
                 ("git stash -- file.txt && git commit -m x", self.feature, 0),
@@ -3641,6 +3642,65 @@ class GitGuardHookTests(unittest.TestCase):
         ):
             with self.subTest(command=command, repo=cwd.name):
                 self.assertEqual(expected, code(command, cwd))
+
+    def test_a_push_word_the_command_makes_is_read_or_blocks(self) -> None:
+        # a value the command makes is read wherever it stands in a push word, and a push word the
+        # guard cannot read (a substitution, a placeholder, a value it cannot follow) blocks
+        feature = str(self.feature)
+
+        def code(command: str) -> int:
+            try:
+                git_guard.evaluate(command, feature, {})
+            except git_guard.Blocked:
+                return 2
+            return 0
+
+        for command in (
+            "f() { git push $1 origin main; }; f --force",
+            'f() { git push origin "$1"; }; f :main',
+            "f() { git push origin $1; }; f +main",
+            "f() { git push $*; }; f --force origin main",
+            'set -- --force; git push "$@" origin main',
+            "F=force; git push --$F origin main",
+            "F=f; git push -$F origin main",
+            'F="origin +main"; git push $F',
+            "F=--force; G=$F; git push origin main $G",
+            'F=(--force); git push origin main "${F[@]}"',
+            "read F <<< --force; git push origin main $F",
+            "F=FORCE; git push origin main --${F,,}",
+            "X=--force; F=X; git push origin main ${!F}",
+            "git push origin main ${X}--force",
+            "git push --for${X}ce origin main",
+            "git push origin main ${X}{-f,-v}",
+            "git push origin main ${X:---force}",
+            "git push origin main $(echo --force)",
+            "git push origin main `echo --force`",
+            "git push origin $(echo +main)",
+            "echo --force | xargs git push origin main",
+            "echo main | xargs git push --force origin",
+            'B=$(git branch --show-current); git push --force origin "$B"',
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(2, code(command))
+        for command in (
+            "B=feature; git push origin $B",
+            'B=$(git branch --show-current); git push -u origin "$B"',
+            'git push -u origin "$(git branch --show-current)"',
+            'git push origin HEAD:"$(git rev-parse --abbrev-ref HEAD)"',
+            "git push -u origin $(git symbolic-ref --short HEAD)",
+            'git push --force-with-lease origin "$(git branch --show-current)"',
+            'f() { git push origin "$1"; }; f feature',
+            'for b in feature; do git push origin "$b"; done',
+            'git push origin "$BRANCH"',
+            "git push origin feature-$X",
+            'M="fix the --frobnicate flag"; git commit -m "$M"',
+            'git commit -m "release ${VERSION}"',
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(0, code(command))
+        with self.assertRaises(git_guard.Blocked) as raised:
+            git_guard.evaluate("git push origin main $(echo --force)", feature, {})
+        self.assertIn("cannot read the push word", str(raised.exception))
 
     def test_the_guards_queries_never_take_the_commands_inline_config(self) -> None:
         argv, _workdir = guard_base.git_base({"workdir": "/x", "configs": ["core.fsmonitor=touch m", "alias.x=y"]})

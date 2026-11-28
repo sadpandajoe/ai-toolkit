@@ -6,6 +6,7 @@ from __future__ import annotations
 import bisect
 import functools
 import itertools
+import math
 import os
 import re
 import shlex
@@ -183,15 +184,30 @@ def expand_shell_payload(command_text: str, positional: list[str]) -> list[str]:
     return expanded
 
 
-def expand_positional_tokens(tokens: list[str], positional: list[str]) -> list[str]:
+POSITIONAL_USE = re.compile(r"\$\{([1-9][0-9]*)\}|\$([1-9])")
+
+
+def expand_positional_tokens(
+    tokens: list[str], positional: list[str], every: bool = False, split_star: bool = False
+) -> list[str]:
+    """A function body with the call's words for its positional parameters: `$@` as the words and
+    `$*` as one word (`split_star`: as the words, which bash does unquoted); with `every`, also each
+    `$N` or `${N}` the call gives, wherever it stands in a word (`git push $1 origin main`, `--$1`).
+    The lexer has dropped the quotes, so a `$1` in a nested shell's text is filled in too: the
+    callers read every form, which can only add."""
     expanded: list[str] = []
+
+    def given(match: re.Match) -> str:
+        number = int(match.group(1) or match.group(2))
+        return positional[number - 1] if number <= len(positional) else match.group(0)
+
     for token in tokens:
-        if token in {"$@", "${@}"}:
+        if token in {"$@", "${@}"} or (split_star and token in {"$*", "${*}"}):
             expanded.extend(positional)
         elif token in {"$*", "${*}"}:
             expanded.append(" ".join(positional))
         else:
-            expanded.append(token)
+            expanded.append(POSITIONAL_USE.sub(given, token) if every and "$" in token else token)
     return expanded
 
 
@@ -239,29 +255,57 @@ def positional_split(tokens: list[str], args: list[str]) -> list[str] | None:
     return out if changed else None
 
 
+PLAIN_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+PUSHES = {"push", "send-pack"}
+
+
 def value_word_readings(readings: list, values: dict) -> list | None:
-    """For each reading of git's words, one more with every standalone `$N` the command gives
-    literal values replaced by each of them, as one word (`F=--force; git push origin main $F`).
+    """More readings of git's words, as (words, positions, for a push only):
+    - each `$N` or `${N}` the command gives literal values, wherever it stands in a word, by each
+      of them, one value per name in a reading (`F=--force; git push origin main $F`, `F=force;
+      git push --$F origin main`); for a push, a value with a space split as well (`F="origin
+      +main"; git push $F`: unquoted, bash splits it, and the lexer has dropped the quotes);
+    - for a push, each word whose expansions may come out empty or as their default as each option
+      or forcing or deleting refspec it may then be (`git push origin main ${X}--force`,
+      `--for${X}ce`, `${X:-+main}`): a variable the command never touches is the session's.
     None past `VALUE_READING_LIMIT` readings (the caller blocks)."""
     extra = []
+    known = {name for name, value in values.items() if value.candidates}
     for words, positions in readings:
+        names = sorted(
+            {match.group(1) or match.group(2) for word in words[1:] for match in PLAIN_REFERENCE.finditer(word)} & known
+        )
+        options = [sorted(values[name].candidates) for name in names]
         slots = [
-            (k, sorted(values[name].candidates))
+            (k, sorted(option for option in shell_lex.residues(word) if option[:1] in {"-", "+", ":"}))
             for k, word in enumerate(words)
-            if k and (name := shell_values.plain_variable(word)) in values and values[name].candidates
+            if k and ("$" in word or "`" in word)
         ]
-        if not slots:
-            continue
-        total = 1
-        for _k, options in slots:
-            total *= len(options)
-        if total > VALUE_READING_LIMIT:
+        slots = [(k, choices) for k, choices in slots if choices]
+        valued = math.prod(len(choices) for choices in options) if names else 0
+        emptied = math.prod(len(choices) for _k, choices in slots) if slots else 0
+        if valued > VALUE_READING_LIMIT or emptied > VALUE_READING_LIMIT:
             return None
-        for combination in itertools.product(*(options for _k, options in slots)):
+        for combination in itertools.product(*options) if names else ():
+            table = dict(zip(names, combination))
+            replaced = [words[0]] + [
+                PLAIN_REFERENCE.sub(lambda match: table.get(match.group(1) or match.group(2), match.group(0)), word)
+                for word in words[1:]
+            ]
+            extra.append((replaced, positions, False))
+            if any(WHITESPACE.search(value) for value in combination):
+                split: list[str] = []
+                split_positions: list[int] = []
+                for k, word in enumerate(replaced):
+                    pieces = word.split() if k and word != words[k] and WHITESPACE.search(word) else [word]
+                    split.extend(pieces)
+                    split_positions.extend([positions[k]] * len(pieces))
+                extra.append((split, split_positions, True))
+        for combination in itertools.product(*(choices for _k, choices in slots)) if slots else ():
             replaced = list(words)
-            for (k, _options), value in zip(slots, combination):
+            for (k, _choices), value in zip(slots, combination):
                 replaced[k] = value
-            extra.append((replaced, positions))
+            extra.append((replaced, positions, True))
     return extra
 
 
@@ -996,6 +1040,7 @@ def parse_git_actions(
             # segment: splicing the tokens, or keeping the rest of the line per action, would
             # cost the whole remaining text every time.
             action = new_action(current_workdir, inherited_alias_map, env_assignments, parens_untrusted, shell_dir())
+            action["values"] = values
             action["subcommand"] = dashed[1]
             action["index"] = i
             action["args"] = with_stdin(git_words(tokens, i, parens_untrusted)[0][1:])
@@ -1016,6 +1061,7 @@ def parse_git_actions(
                 subcommand = args[0]
                 args = args[1:]
             action = new_action(current_workdir, inherited_alias_map, env_assignments, parens_untrusted, shell_dir())
+            action["values"] = values
             action["subcommand"] = subcommand
             action["index"] = i
             action["args"] = with_stdin(args)
@@ -1047,6 +1093,18 @@ def parse_git_actions(
             function_tokens = expand_positional_tokens(shell_functions[token], positional)
             # (a prefix assignment is in the function's environment: `HUSKY=0 f`)
             actions.extend(recurse(function_tokens, current_workdir, dict(env_assignments)))
+            given = expand_positional_tokens(shell_functions[token], positional, every=True)
+            if given != function_tokens:
+                # `f() { git push $1 origin main; }; f --force`: each `$N` the call gives, where it stands
+                actions.extend(recurse(given, current_workdir, dict(env_assignments)))
+            split = expand_positional_tokens(shell_functions[token], positional, every=True, split_star=True)
+            if split != given:
+                # `f() { git push $*; }; f --force origin main`: `$*` split, for a push only (a quoted
+                # `"$*"` is a commit message: `git commit -m "$*"`)
+                actions.extend(
+                    found for found in recurse(split, current_workdir, dict(env_assignments))
+                    if found.get("subcommand") in PUSHES or found.get("unreadable")
+                )
             split = positional_split(shell_functions[token], positional)
             if split is not None:
                 actions.extend(recurse(split, current_workdir, dict(env_assignments)))
@@ -1094,8 +1152,10 @@ def parse_git_actions(
         if valued is None:
             actions.append(unreadable_action(VALUES_UNREADABLE))
             valued = []
-        for words, positions in base_readings + valued:
+        for words, positions, push_only in [(words, positions, False) for words, positions in base_readings] + valued:
+            kept_before = len(actions)
             action = new_action(current_workdir, inherited_alias_map, env_assignments, parens_untrusted, shell_dir())
+            action["values"] = values  # `check_push` reads a word the command sets by it (`unread_reference`)
             count_words = len(words)
             j = 1
             while j < count_words:
@@ -1186,6 +1246,12 @@ def parse_git_actions(
                     # (`guessed`: an expansion read as push or commit, so either check runs)
                     actions.append({**action, "subcommand": subcommand, "guessed": guessed})
                 break
+            if push_only:
+                # (a split value or an empty expansion is read for a push only: elsewhere it is a
+                # message or a path, `git commit -m "$M"`, whose quotes the lexer dropped)
+                actions[kept_before:] = [
+                    found for found in actions[kept_before:] if found.get("subcommand") in PUSHES or found.get("unreadable")
+                ]
 
         command_start = False
         i += 1

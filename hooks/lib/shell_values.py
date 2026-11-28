@@ -18,7 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
-from shell_lex import KEYWORDS, SEPARATORS
+from shell_lex import CURRENT_BRANCH_SUBSTITUTIONS, KEYWORDS, SEPARATORS
 
 NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 NAME_WORD = re.compile(NAME)
@@ -32,12 +32,20 @@ ASSIGNMENT_START = set(" \t\n;&|(`'\"")  # what may stand before `NAME=` that st
 READABLE_HEADS = {"export", "readonly"}  # a bare `export NAME` keeps the value
 CLEARING_HEADS = {"source", ".", "eval"}  # may assign anything
 POSITIONAL = "@"  # the table's key for the positional parameters (`set -- ...`)
+# `NAME=$(git branch --show-current)` (quoted or not, any spelling `check_push` reads as the branch)
+BRANCH_WRITE = re.compile(
+    rf"(?<![A-Za-z0-9_])({NAME})=(\"?)(?:{'|'.join(re.escape(form) for form in CURRENT_BRANCH_SUBSTITUTIONS)})\2(?=$|[\s;&|)])"
+)
+# a parameter expansion: `${!N}`/`${#N}` (1), its name (2), what follows it in the braces (3), or `$N` (4)
+REFERENCE = re.compile(rf"\$\{{([!#]?)({NAME})([^}}]*)\}}|\$({NAME})")
+POSITIONAL_REFERENCE = re.compile(r"\$(?:[1-9@*#]|\{[!#]?(?:[1-9][0-9]*|[@*#])[^}]*\})")
 
 
 @dataclass(frozen=True)
 class Value:
     candidates: frozenset
     unknown: bool
+    branch: bool = False  # unknown only as the current branch: each write is `BRANCH_WRITE`
 
 
 def plain_variable(word: str) -> str | None:
@@ -106,7 +114,8 @@ def assigned_values(tokens: list[str], text: str, inherited: dict | None = None)
             name, plus, value = match.groups()
             touch(name)
             token_assignments[name] = token_assignments.get(name, 0) + 1
-            if plus or value.startswith("(") or UNREADABLE_VALUE.search(value):
+            array = not value and index + 1 < len(tokens) and tokens[index + 1] == "("  # `F=(--force)`
+            if plus or array or value.startswith("(") or UNREADABLE_VALUE.search(value):
                 unknown.add(name)
             else:
                 candidates[name].add(value)
@@ -162,20 +171,61 @@ def assigned_values(tokens: list[str], text: str, inherited: dict | None = None)
     clearing = not CLEARING_HEADS.isdisjoint(tokens) and any(
         token in CLEARING_HEADS and command_position(tokens, index) for index, token in enumerate(tokens)
     )
-    if clearing or re.search(r"(?<![A-Za-z0-9_])IFS(?![A-Za-z0-9_])", text):
+    ifs = bool(re.search(r"(?<![A-Za-z0-9_])IFS(?![A-Za-z0-9_])", text))
+    if clearing or ifs:
         for name in used:
             touch(name)
             unknown.add(name)
-    table = {name: Value(frozenset(values), name in unknown) for name, values in candidates.items()}
+    branch_writes: dict[str, int] = {}
+    for match in BRANCH_WRITE.finditer(text):
+        branch_writes[match.group(1)] = branch_writes.get(match.group(1), 0) + 1
+
+    def branch_only(name: str) -> bool:
+        return (
+            not candidates[name] and not clearing and name not in written
+            and 0 < branch_writes.get(name, 0) == text_assignments.get(name, 0)
+            and not ifs
+        )
+
+    table = {
+        name: Value(frozenset(values), name in unknown, name in unknown and branch_only(name))
+        for name, values in candidates.items()
+    }
     if sets_positional(tokens):
         table[POSITIONAL] = Value(frozenset(), True)
     for name, value in (inherited or {}).items():
         if name in table:
             mine = table[name]
-            table[name] = Value(mine.candidates | value.candidates, mine.unknown or value.unknown)
+            branch = (mine.branch or not mine.unknown) and (value.branch or not value.unknown)
+            unknown_either = mine.unknown or value.unknown
+            table[name] = Value(mine.candidates | value.candidates, unknown_either, unknown_either and branch)
         else:
             table[name] = value
     return table
+
+
+def unread_reference(word: str, table: dict) -> str | None:
+    """Why `word` holds a value the command makes that the guard cannot read, or None: a variable
+    the command sets to what it cannot read (`read`, an array, a substitution, another variable;
+    not one set only to the current branch), one transformed by the shell (`${F,,}`, `${F:-x}`), an
+    indirect expansion (`${!F}`), or a positional parameter that `set` gives. A variable the
+    command never touches is the session environment's, and reads as the callers read it."""
+    for match in REFERENCE.finditer(word):
+        if match.group(1) == "!":
+            return "an indirect expansion"
+        if match.group(1) == "#":
+            continue  # `${#F}`, a length: a number
+        name = match.group(2) or match.group(4)
+        value = table.get(name)
+        if value is None:
+            continue
+        if match.group(2) and match.group(3):
+            return f"`{name}`, which the command sets, changed by the shell"
+        if value.unknown and not value.branch:
+            return f"`{name}`, which the command sets to a value the guard cannot read"
+    if POSITIONAL in table and POSITIONAL_REFERENCE.search(word):
+        return "a positional parameter that `set` gives"
+    return None
 
 
 def split_readings(value: str) -> list[list[str]]:

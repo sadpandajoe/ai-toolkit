@@ -35,7 +35,11 @@ def head_name(word: str) -> str:
 # of the current directory. Exactly this text, in the `$(...)` or the backtick spelling.
 TOPLEVEL_SUBSTITUTIONS = ("$(git rev-parse --show-toplevel)", "`git rev-parse --show-toplevel`")
 # The one substitution `check_push` resolves: the current branch, which it reads itself.
-CURRENT_BRANCH_SUBSTITUTIONS = ("$(git branch --show-current)", "`git branch --show-current`")
+# what prints the current branch, as `check_push` reads it (`$(...)` and backtick forms of each)
+CURRENT_BRANCH_COMMANDS = ("git branch --show-current", "git rev-parse --abbrev-ref HEAD", "git symbolic-ref --short HEAD")
+CURRENT_BRANCH_SUBSTITUTIONS = tuple(
+    form for command in CURRENT_BRANCH_COMMANDS for form in (f"$({command})", f"`{command}`")
+)
 
 HEREDOC = re.compile(r"<<(-?)[ \t]*(['\"]?)([^\s'\"<>;|&()\\]+)\2")
 WORD_START = " \t\n;&|("
@@ -450,8 +454,13 @@ def tokenize(text: str) -> list[str]:
 READ_SUBSTITUTIONS = (
     (["$", "(", "git", "rev-parse", "--show-toplevel", ")"], TOPLEVEL_SUBSTITUTIONS[0]),
     (["`git", "rev-parse", "--show-toplevel`"], TOPLEVEL_SUBSTITUTIONS[1]),
-    (["$", "(", "git", "branch", "--show-current", ")"], CURRENT_BRANCH_SUBSTITUTIONS[0]),
-    (["`git", "branch", "--show-current`"], CURRENT_BRANCH_SUBSTITUTIONS[1]),
+) + tuple(
+    (words, form)
+    for command in CURRENT_BRANCH_COMMANDS
+    for words, form in (
+        (["$", "("] + command.split() + [")"], f"$({command})"),
+        ([f"`{command.split()[0]}"] + command.split()[1:-1] + [f"{command.split()[-1]}`"], f"`{command}`"),
+    )
 )
 
 

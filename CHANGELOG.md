@@ -74,8 +74,15 @@
     `HUSKY=0` on a merge, am, rebase, pull, cherry-pick or revert;
   - variables, read by every value the command gives them
     (`P=push; P=status true; git $P --force origin main`, `c='gh pr'; $c merge
-    12`). A subcommand the guard cannot read (`git $(echo push)`, `git
-    "$@"`) blocks;
+    12`), wherever they stand in a word (`F=force; git push --$F origin
+    main`), and a function's positional parameters by the call's words. A
+    subcommand the guard cannot read (`git $(echo push)`, `git "$@"`) blocks,
+    and so does a push word the guard cannot read: a substitution (`git push
+    origin main $(echo --force)`) other than the current branch's, a
+    placeholder (`... | xargs git push origin main`), or a value it cannot
+    follow (`G=$F`, an array, `read`). A push word glued to an expansion is
+    read with it empty too (`git push origin main ${X}--force`). Pushing a tag
+    through a substitution now blocks: push it by name;
   - brace words, expanded in bash's order (`git {push,origin} --force main`);
   - an expansion that may be git (`$GIT`, `$(which git)`), read by git's own
     rules. A commit behind one (`$GIT commit -m x`, `svn --username "$U"
@@ -83,8 +90,8 @@
     command the guard does not know, an unquoted `$(which git)`, a
     redirection after the expansion and a configured alias are read too
     (`setsid $(which git) commit -n`, `setsid git ci`);
-  - a forced push to a placeholder another program fills (`find ... -exec
-    git push -f origin {}`, `xargs -I{}`);
+  - a push to a placeholder another program fills, forced or not, since the
+    word may be `+main` (`find ... -exec git push origin {}`, `xargs -I{}`);
   - what git changes on the way, from one table of neutral subcommands
     (`git_effects`):
     - the branch: `git branch -M main`, `git checkout main --`;

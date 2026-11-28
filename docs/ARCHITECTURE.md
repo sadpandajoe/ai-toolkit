@@ -220,13 +220,24 @@ checks nothing is visible in the record. Its known limits:
   is read as `git push`/`git commit` for an explicit main destination, a
   ref-wide flag or a long `--no-verify`, and the text that can be its value
   (the segments that write it, here-strings, here-document bodies) is read as
-  text. Positional parameters are split in the same two places. Not seen: a
-  multi-word value used unquoted among git's arguments, a value that is only
-  part of a word or a function's positional parameter in a push option or
-  refspec (`F=force; git push --$F origin main`, `git push origin main
-  ${X}--force`, `f() { git push $1 origin main; }; f --force`), a push option
-  from the session environment (`git push origin main $F`), and a variable set
-  for later commands through a file the shell sources at start;
+  text. Positional parameters are split in the same two places. A value is
+  read wherever it stands in a word (`F=force; git push --$F origin main`), a
+  function's positional parameters by the call's words (`f() { git push $1
+  origin main; }; f --force`), and, in a push, a value with a space split too
+  (`F="origin +main"; git push $F`) and a word whose expansions are empty or
+  take their default as each option or refspec it may then be (`git push
+  origin main ${X}--force`, `--for${X}ce`). A push word the guard cannot read
+  blocks: a command substitution (`$(echo --force)`) other than one printing
+  the current branch (`$(git branch --show-current)`, `$(git rev-parse
+  --abbrev-ref HEAD)`, `$(git symbolic-ref --short HEAD)`, or a variable set
+  only to one), a placeholder another program fills in (`find -exec`, `xargs
+  -I{}`, and the words `xargs` appends), and a variable the command sets in a
+  way the guard cannot follow (`G=$F`, an array, `read`, `${F,,}`, `${!F}`,
+  `$@` after `set`). So a tag pushed through a substitution (`git push origin
+  "v$(cat VERSION)"`) blocks, an accepted over-block: push it by name. Not
+  seen: a whole push option from the session environment (`git push origin
+  main $F`), and a variable set for later commands through a file the shell
+  sources at start;
 - brace words are expanded in bash's order, sequences included, for the whole
   segment in both walkers (`git {push,origin} --force main`, `{gh,pr} merge 12`,
   `ma{i..i}n`); past 1,024 words a segment that names git or gh blocks. A
@@ -250,9 +261,9 @@ checks nothing is visible in the record. Its known limits:
   (`setsid`, `caffeinate`, `flock x`, or an option's value it takes for the
   command: `exec -a echo`), a later word that may start git (git with a git
   command or an alias the repository configures, `setsid git ci`) is read as
-  the command too; past 16 of them the command blocks. A forced or deleting
-  push to a placeholder another program fills (`find ... -exec git push -f
-  origin {}`, `xargs -I{}`) blocks. A printing command (`echo git push`) runs
+  the command too; past 16 of them the command blocks. A push with a
+  placeholder another program fills (`find ... -exec git push origin {}`,
+  `xargs -I{}`, `... | xargs git push`) blocks. A printing command (`echo git push`) runs
   none. Accepted over-blocks: a word list or a remote command that holds a
   forced push (`for w in git push --force ...`, `ssh host git push --force
   origin main`, `docker exec app git push ...`). git nested more than 8 levels
