@@ -285,7 +285,18 @@ checks nothing is visible in the record. Its known limits:
   themselves (`./switch.sh && git push -f origin HEAD`);
 - the guard's own git queries take from the command only the variables that
   choose the repository and index, run git's absolute path from the hook's own
-  PATH, and never run fsmonitor or write the index. They list paths raw (`-z`:
+  PATH, and never run fsmonitor or write the index or a file, since they run
+  before the command is approved:
+  - the add dry run takes only options that cannot write. `-p`, `-e`, `-i`,
+    `--refresh`, `--no-dry-run` or an unknown option makes the add's paths
+    unknown without running git;
+  - a revision that starts with `-` is never passed (`--source=--output=f`
+    would make `git diff` write `f`);
+  - a worktree is compared with plumbing (`diff-files`, `diff-index`), since
+    `git diff` refreshes the index and writes it. A file touched but unchanged
+    is listed then: a commit counts it, and the verify gate drops it by
+    content.
+  They list paths raw (`-z`:
   `core.quotePath` would quote `.ai-toolkit/café.md`) and from the top of the
   repository (`diff.relative=false`), and a dry-run line they cannot read (a
   newline in a path) makes the add unknown. What they then cannot see

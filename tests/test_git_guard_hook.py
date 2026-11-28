@@ -31,6 +31,7 @@ sys.path.insert(0, str(ROOT / "hooks" / "lib"))
 import git_guard  # noqa: E402
 import git_effects  # noqa: E402
 import git_walk  # noqa: E402
+import verify_record  # noqa: E402
 import guard_base  # noqa: E402
 import gh_args  # noqa: E402
 import shell_tokens  # noqa: E402
@@ -3378,6 +3379,63 @@ class GitGuardHookTests(unittest.TestCase):
                 ("git rebase origin/main", self.feature, 0),
                 ("git push origin feature", self.feature, 0),
                 ("git push -f", self.feature, 0),
+            )
+        )
+
+    def test_evaluating_a_command_changes_nothing_in_the_repository(self) -> None:
+        # The guard runs before the command is approved: its own git queries must not stage,
+        # refresh the index (which runs `post-index-change`), or write a file the command names.
+        base = Path(tempfile.mkdtemp(dir=self.temporary.name))
+        repo = self.make_repo(base / "quiet")
+        (repo / "tracked.txt").write_text("a\n")
+        git(repo, "add", "tracked.txt")
+        git(repo, "commit", "-q", "-m", "base")
+        git(repo, "branch", "other")
+        (repo / "PROJECT.md").write_text("state\n")
+        marker = base / "index-written"
+        hook = repo / ".git" / "hooks" / "post-index-change"
+        hook.write_text(f"#!/bin/sh\ntouch {marker}\n")
+        hook.chmod(0o755)
+        later = time.time() + 5
+        os.utime(repo / "tracked.txt", (later, later))  # touched, content unchanged
+        index = (repo / ".git" / "index").read_bytes()
+
+        def listing() -> list[str]:
+            return sorted(str(path.relative_to(base)) for path in base.rglob("*") if path != marker)
+
+        before = listing()
+        commands = (
+            "git add --no-dry-run PROJECT.md",
+            "git add -e",
+            "git add -p && git commit -m x",
+            "git add --refresh tracked.txt && git commit -m x",
+            "git commit -a -m x",
+            "git commit -m x tracked.txt",
+            f"git restore --source=--output={base / 'out1'} --staged .",
+            f"git restore -s--output={base / 'out2'} --staged .",
+            f"git checkout other -- . && git reset --soft --output={base / 'out3'} && git commit -m x",
+        )
+        with mock.patch.dict(os.environ, {"GIT_EDITOR": "true"}):
+            for command in commands:
+                with self.subTest(command=command):
+                    try:
+                        git_guard.evaluate(command, str(repo), {})
+                    except git_guard.Blocked:
+                        pass
+                    self.assertEqual(index, (repo / ".git" / "index").read_bytes(), "the index changed")
+                    self.assertFalse(marker.exists(), "a query wrote the index (post-index-change ran)")
+                    self.assertEqual(before, listing(), "a query wrote a file")
+            # the verify gate's read of the worktree: a touched file is not a change
+            read = verify_record.worktree_paths(str(repo), "HEAD", lambda path: False)
+        self.assertIsNotNone(read)
+        self.assertNotIn("tracked.txt", read[0])
+        self.assertFalse(marker.exists(), "the verify gate's query wrote the index")
+        self.hook_codes(
+            (
+                ("git add -p && git commit -m x", repo, 2),
+                ("git add -e && git commit -m x", repo, 2),
+                ("git add -A && git commit -m x", repo, 2),
+                ("git add tracked.txt && git commit -m x", repo, 0),
             )
         )
 

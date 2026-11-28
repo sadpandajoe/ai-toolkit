@@ -55,9 +55,15 @@
   Before, a `PATH=` prefix, or `core.fsmonitor` in the command's config, ran
   a program while the guard was only evaluating the command. The queries now
   run git from the hook's own PATH, with fsmonitor off and no index write, and
-  take only the variables that choose the repository. Config they cannot see
-  (`HOME=`, `GIT_CONFIG_*`, `env -i`) makes a commit or push block. Each of
-  these was allowed before and now blocks or is read:
+  take only the variables that choose the repository. They wrote in other ways
+  too, main included:
+  - `git add --no-dry-run PROJECT.md` or `git add -e` made the guard's dry run
+    stage the file;
+  - a worktree `git diff` refreshed the index and ran `post-index-change`.
+  The dry run now takes only options that cannot write, a revision starting
+  with `-` is never passed, and worktrees are read with plumbing. Config they
+  cannot see (`HOME=`, `GIT_CONFIG_*`, `env -i`) makes a commit or push block.
+  Each of these was allowed before and now blocks or is read:
   - text handed to a shell, read the same way by both walkers: `bash -c -x`,
     `env -S`, fish and pwsh flags, `trap --`, `flock -c`, `su -c`;
   - variables, read by every value the command gives them

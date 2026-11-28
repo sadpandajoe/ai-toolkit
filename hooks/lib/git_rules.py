@@ -68,6 +68,32 @@ UNKNOWN_ADDED = "\ue001"  # a staged path an expansion names (`git add -f $F`)
 EXPANDED_PATH = re.compile(r"[$`]")  # a parameter or command substitution: what it names is unknown
 
 
+# The options the guard's `git add --dry-run` may take from the command. Any other one may change
+# the repository while the command is only being evaluated (`--no-dry-run`, `-e`, `-p`, `-i`,
+# `--refresh`), so the add stages unknown paths and git is not run.
+ADD_DRY_RUN_OPTIONS = frozenset(
+    {
+        "-n", "--dry-run", "-v", "--verbose", "-f", "--force", "-A", "--all", "--no-ignore-removal",
+        "--no-all", "--ignore-removal", "-u", "--update", "-N", "--intent-to-add", "--ignore-errors",
+        "--ignore-missing", "--sparse", "--renormalize", "--chmod=+x", "--chmod=-x",
+    }
+)
+ADD_DRY_RUN_SHORT = frozenset("nvfAuN")
+
+
+def dry_run_takes(args: list[str]) -> bool:
+    """Whether every option word of `git add <args>` is one the dry run may take."""
+    for arg in args:
+        if arg == "--":
+            return True
+        if not arg.startswith("-") or arg == "-" or arg in ADD_DRY_RUN_OPTIONS:
+            continue
+        if not arg.startswith("--") and set(arg[1:]) <= ADD_DRY_RUN_SHORT:
+            continue
+        return False
+    return True
+
+
 def paths_added(action: dict) -> list[str]:
     """What `git add <args>` (or `git stage`) would stage, as repository paths where git can
     tell. A brace word is every path it makes; a path an expansion names is `UNKNOWN_ADDED`."""
@@ -78,6 +104,8 @@ def paths_added(action: dict) -> list[str]:
     args = [alternative for arg in own_args(action.get("args", [])) for alternative in brace_words(arg)]
     if BRACE_OVERFLOW in args or any(EXPANDED_PATH.search(arg) and not arg.startswith("-") for arg in args):
         return [UNKNOWN_ADDED]  # (a glob is git's to read: its dry run below matches it)
+    if not dry_run_takes(args):
+        return [UNKNOWN_ADDED]  # an option the dry run must not run (`-p`, `-e`, `--no-dry-run`)
     listed = git_output(action, ["add", "--dry-run", *args])
     if listed is not None:
         found = []
@@ -207,14 +235,16 @@ def commit_staging(action: dict, args: list[str]) -> list[str]:
     if "pathspec-from-file" in options:
         found.append(UNKNOWN_ADDED)
     if "all" in options:
-        listed = names(git_output(action, ["diff", "--name-only", "-z"]))
+        # plumbing: `git diff` refreshes the index to compare the worktree, which writes it and
+        # runs `post-index-change`; a file touched but unchanged is listed too (it only adds)
+        listed = names(git_output(action, ["diff-files", "--name-only", "-z"]))
         found += listed if listed is not None else [UNKNOWN_ADDED]
     paths = [operand for operand in operands if operand != "--"]
     if paths:
         if any(EXPANDED_PATH.search(path) for path in paths):
             found.append(UNKNOWN_ADDED)
         else:
-            listed = names(git_output(action, ["diff", "--name-only", "-z", "HEAD", "--", *paths]))
+            listed = names(git_output(action, ["diff-index", "--name-only", "-z", "HEAD", "--", *paths]))
             found += listed if listed is not None else paths
     return found
 
@@ -255,9 +285,10 @@ def check_commit(action: dict, added_before: list[str]) -> None:
     if UNKNOWN_ADDED in added_before:
         raise block(
             "the guard cannot tell what this commit includes: the same command stages paths the "
-            "guard cannot list (a path an expansion names, or an add under configuration the guard "
-            "cannot read), and local workflow state files must stay out of commits. Stage named "
-            "paths, or run `git commit` as a command of its own."
+            "guard cannot list (a path an expansion names, an add under configuration the guard "
+            "cannot read, or an add option its dry run does not run, such as `-p`), and local "
+            "workflow state files must stay out of commits. Stage named paths, or run `git commit` "
+            "as a command of its own."
         )
     args = own_args(action.get("args", []))
     for raw_config in action.get("configs", []):

@@ -126,8 +126,14 @@ def split_paths(operands: list[str]) -> tuple[list[str], list[str] | None]:
     return operands, None
 
 
+def readable_rev(rev: str) -> bool:
+    """Whether `rev` may go to the guard's own git queries: never an expansion, and never a word
+    git would take for an option (`--output=<path>` makes `git diff` write a file)."""
+    return bool(rev) and not rev.startswith("-") and not EXPANDED.search(rev)
+
+
 def resolves(action: dict, rev: str, tree: bool = False) -> bool:
-    if EXPANDED.search(rev):
+    if not readable_rev(rev):
         return False
     return git_output(action, ["rev-parse", "--verify", "-q", rev + ("^{tree}" if tree else "")]) is not None
 
@@ -137,7 +143,7 @@ def tree_paths(action: dict, tree: str, paths: list[str]) -> list[str]:
     reads globs and pathspec magic as checkout does; `ls-tree` reads them literally), else the tree's
     own listing (an unborn HEAD), else the literal paths. A path the guard cannot name for an expanded
     tree or path, or for a pattern only the first listing reads."""
-    if EXPANDED.search(tree) or any(EXPANDED.search(path) for path in paths):
+    if not readable_rev(tree) or any(EXPANDED.search(path) for path in paths):
         return [UNKNOWN_PATH]
     changed = names(git_output(action, ["diff", "--name-only", "-z", "--no-renames", "HEAD", tree, "--", *paths]))
     if changed is not None:
@@ -184,7 +190,7 @@ def reset_effect(action: dict, args: list[str]) -> Effect:
     revisions, paths = split_paths(operands)
     if "soft" in options:
         rev = revisions[0] if revisions else "HEAD"
-        if EXPANDED.search(rev) or action.get("workdir") is None:
+        if not readable_rev(rev) or action.get("workdir") is None:
             return Effect(paths=[UNKNOWN_PATH])
         if not resolves(action, rev):
             return Effect()  # the reset fails, so nothing it would undo is staged

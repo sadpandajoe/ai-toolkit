@@ -66,6 +66,8 @@ def toplevel(cwd: str) -> str | None:
 
 
 def commit(top: str, ref: str = "HEAD") -> str | None:
+    if ref.startswith("-"):
+        return None  # a word git would take for an option is no branch
     out = git(top, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
     return out.strip() if out else None
 
@@ -88,19 +90,38 @@ def _paths(out: str | None) -> list[str]:
     return [path for path in (out or "").split("\0") if path]
 
 
+def unchanged(top: str, base: str, paths: list[str]) -> set[str]:
+    """Which of `paths` hold `base`'s content on disk: a file touched but unchanged, which the
+    plumbing `diff-index` lists because it does not refresh the index."""
+    if not paths:
+        return set()
+    out = git(top, "--literal-pathspecs", "ls-tree", "-r", "-z", base, "--", *paths)
+    same: set[str] = set()
+    for entry in _paths(out):
+        meta, _, path = entry.partition("\t")
+        fields = meta.split()
+        if len(fields) == 3 and blob_id(top, path) == fields[2]:
+            same.add(path)
+    return same
+
+
 def worktree_paths(
     top: str, base: str, skip: Skip, outputs: frozenset[str] = frozenset()
 ) -> tuple[list[str], set[str]] | None:
     """Every path whose working-tree content differs from `base`, and which of those git
     does not track. Untracked `outputs` (files an earlier check created, such as
     `.coverage`) are left out: they are what a check wrote, not the tree under test."""
-    tracked = git(top, "diff", "--name-only", "--no-renames", "-z", base, "--")
+    # plumbing: `git diff` refreshes the index to compare the worktree, which writes it (and runs
+    # `post-index-change`) while the command is only being evaluated
+    tracked = git(top, "diff-index", "--name-only", "--no-renames", "-z", base, "--")
     untracked = git(top, "ls-files", "--others", "--exclude-standard", "-z")
     if tracked is None or untracked is None:
         return None
+    changed = _paths(tracked)
+    changed_set = set(changed) - unchanged(top, base, changed)
     # An untracked nested repository lists as `dir/`; only an explicit `git add` commits it.
     loose = {path for path in _paths(untracked) if not path.endswith("/") and path not in outputs}
-    paths = [path for path in sorted(set(_paths(tracked)) | loose) if not skip(path)]
+    paths = [path for path in sorted(changed_set | loose) if not skip(path)]
     return paths, loose & set(paths)
 
 
