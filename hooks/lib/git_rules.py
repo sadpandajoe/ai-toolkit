@@ -603,7 +603,9 @@ def check_push(action: dict) -> None:
     config_source = unread_config_source(action)
     if config_source:
         raise block(CONFIG_SOURCE.format(source=config_source, what="push"))
-    unread = unread_push_word(action, args)
+    # (a push guessed twice, git behind an expansion and its subcommand from one, `$X $(command -v
+    # gh) pr edit -b "$(...)"`, is read by its literal words only: it is most likely no git at all)
+    unread = None if action.get("maybe_git") and action.get("guessed") else unread_push_word(action, args)
     if unread:
         raise block(PUSH_WORD_UNREADABLE.format(word=unread[0], why=unread[1]))
     # the same command switched branches first (`git checkout main && git push -f origin HEAD`):

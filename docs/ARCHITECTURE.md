@@ -258,7 +258,11 @@ checks nothing is visible in the record. Its known limits:
   git command name after it (`setsid $GIT push`, `setsid $(which git) 2>/dev/null
   commit`, `svn --username "$U" commit`),
   is read as git by git's own rules, in command order and with the command's
-  environment: it blocks what a literal `git` there would. A reading whose
+  environment, each `$(...)` one of its words as a literal git's is (`$GIT
+  commit -m $(cat msg) -n`, `$GIT -c x=$(echo y) commit -n`): it blocks what a
+  literal `git` there would. A push guessed twice, git behind an expansion and
+  its subcommand from one (`$X $(command -v gh) pr edit -b "$(cat b)"`), is
+  read by its literal words only: a push word it cannot read does not block it. A reading whose
   subcommand is no git command, that runs outside any repository, or whose
   subcommand cannot be read is dropped; past 16 the command blocks. Such a
   reading, or git's subcommand guessed from an expansion (`git $X`), with an

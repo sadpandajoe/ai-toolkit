@@ -93,7 +93,8 @@
     echo '|'`, `G=gh; $G -R $(echo o/r) pr merge 12; echo '|'`);
   - brace words, expanded in bash's order (`git {push,origin} --force main`);
   - an expansion that may be git (`$GIT`, `$(which git)`), read by git's own
-    rules. A commit behind one (`$GIT commit -m x`, `svn --username "$U"
+    rules, each `$(...)` one of its words (`$GIT commit -m $(cat msg) -n`,
+    `$GIT -c x=$(echo y) commit -n`, `$GIT push origin $(echo +main)`). A commit behind one (`$GIT commit -m x`, `svn --username "$U"
     commit`) is no longer blocked outright: the one loosening. Behind a
     command the guard does not know, an unquoted `$(which git)`, a
     redirection after the expansion and a configured alias are read too

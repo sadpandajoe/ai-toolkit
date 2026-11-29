@@ -3810,6 +3810,40 @@ class GitGuardHookTests(unittest.TestCase):
         tokens = shell_tokens.join_toplevel(shell_tokens.tokenize("for c in a; do :; done; f() { :; K=x; }; echo for L"))
         self.assertEqual({"c"}, shell_values.certain_names(tokens))
 
+    def test_git_behind_an_expansion_reads_its_words_as_a_literal_gits(self) -> None:
+        # each `$(...)` is one of git's words, so the words after it are read; a push guessed
+        # twice (git behind an expansion, its subcommand from one) is read by its literal words
+        feature = str(self.feature)
+
+        def code(command: str) -> int:
+            try:
+                git_guard.evaluate(command, feature, {})
+            except git_guard.Blocked:
+                return 2
+            return 0
+
+        for command in (
+            "$GIT commit -m $(cat msg) -n",
+            "$GIT -c x=$(echo y) commit -n -m x",
+            "$GIT push origin $(echo +main)",
+            "$GIT push $(echo -f) origin main",
+            "$(which git) push origin $(echo :main)",
+            "`which git` push origin $(echo +main)",
+            "setsid $GIT push origin $(echo +main)",
+            "setsid $GIT -c x=$(echo y) commit -n -m x",
+            "$(which git) $(echo push) --force origin main",
+            "$GIT $SUB --force origin main",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(2, code(command))
+        for command in (
+            '$X $(command -v gh) pr edit 12 -b "$(cat body.md)"',
+            '`true` $(command -v gh) pr view 12 --title "$(git log -3)"',
+            "$GIT log --since $(date +%F) --oneline",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(0, code(command))
+
     def test_the_guards_queries_never_take_the_commands_inline_config(self) -> None:
         argv, _workdir = guard_base.git_base({"workdir": "/x", "configs": ["core.fsmonitor=touch m", "alias.x=y"]})
         self.assertNotIn("-c", argv)

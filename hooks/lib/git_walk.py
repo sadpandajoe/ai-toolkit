@@ -64,7 +64,13 @@ def git_word_after(tokens: list[str], k: int, end: int) -> int:
     """The index of the first word from `k` on that is not one of git's options or a redirection
     (`git -C d 2>/dev/null push`, `$GIT 2>/dev/null commit`: the subcommand)."""
     while k < end and not ("$" in tokens[k] or "`" in tokens[k]):
-        if tokens[k] in shell_tokens.REDIRECTIONS:
+        if shell_lex.opens_substitution(tokens, k):
+            # an option's value with a `$(...)` in it (`-c x=$(echo y)`, `-C $(pwd)`): one word
+            close = substitution_close(tokens, k - 1, end)
+            if close is None:
+                return end
+            k = close + 1
+        elif tokens[k] in shell_tokens.REDIRECTIONS:
             k += 2  # the operator and its target
         elif isinstance(tokens[k], shell_tokens.FdWord) and k + 1 < end:
             k += 1
@@ -428,10 +434,11 @@ def segment_end_index(tokens: list[str], start: int) -> int:
 
 def command_end_index(tokens: list[str], start: int) -> int:
     """`segment_end_index`, stepping over each `$( ... )` as one word (`setsid $(which git) commit`
-    is one command; the lexer gives the substitution's parentheses tokens of their own)."""
+    is one command; the lexer gives the substitution's parentheses tokens of their own), a word
+    glued before it too (`-c x=$(echo y)`)."""
     end = start
     while end < len(tokens) and tokens[end] not in SEPARATORS:
-        if tokens[end] == "$" and end + 1 < len(tokens) and tokens[end + 1] == "(":
+        if end + 1 < len(tokens) and shell_lex.opens_substitution(tokens, end + 1):
             close = substitution_close(tokens, end, len(tokens))
             if close is None:
                 return len(tokens)
@@ -620,7 +627,8 @@ def parse_git_actions(
         resolve (`$GIT`, a variable set to what it cannot read), read as git (`maybe_git_words`)."""
         if maybe_starts[0] >= MAYBE_GIT_LIMIT:
             return maybe_git_words([], tokens[start])  # past the cap: counted, nothing read
-        return maybe_git_words(with_stdin(list(tokens[start + 1 : seg_end(start + 1)])), tokens[start])
+        # git's words as a literal git's are read: each `$(...)` one word (`$GIT commit -m $(cat m) -n`)
+        return maybe_git_words(with_stdin(git_words(tokens, start, parens_untrusted)[0][1:]), tokens[start])
 
     def substitution_head(start: int) -> list[dict]:
         """`$(which git) push ...`: the lexer splits a `$(...)` in command position into its own
@@ -636,8 +644,8 @@ def parse_git_actions(
                     break
         if close is None or close + 1 >= count or tokens[close + 1] in SEPARATORS:
             return []
-        end = segment_end_index(tokens, close + 1)
-        return maybe_git_words(list(tokens[close + 1 : end]), "$(" + " ".join(tokens[start + 2 : close]) + ")")
+        words = shell_tokens.command_words(tokens, close + 1, merge=not parens_untrusted)[0]
+        return maybe_git_words(words, "$(" + " ".join(tokens[start + 2 : close]) + ")")
 
     def maybe_git_words(words: list[str], head: str) -> list[dict]:
         """`words`, the words after a command word the guard cannot resolve (`head`), read as
@@ -744,7 +752,8 @@ def parse_git_actions(
         found = recurse(tail, current_workdir, dict(env_assignments))
         if tokens[start].startswith("`"):
             # `` `which git` push ...``: the span stands where the command word does, so it may be git
-            found += maybe_git_words(tail, " ".join(tokens[start : closing + 1]))
+            words = shell_tokens.command_words(tokens, closing + 1, merge=not parens_untrusted)[0]
+            found += maybe_git_words(words, " ".join(tokens[start : closing + 1]))
         return found
 
     while i < count:
