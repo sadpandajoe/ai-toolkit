@@ -3702,6 +3702,39 @@ class GitGuardHookTests(unittest.TestCase):
             git_guard.evaluate("git push origin main $(echo --force)", feature, {})
         self.assertIn("cannot read the push word", str(raised.exception))
 
+    def test_a_command_with_a_quoted_operator_is_read_by_its_values_and_substitutions(self) -> None:
+        # a quoted `|` makes the guard read each piece of the command again: with what the
+        # command's variables hold, a piece with an expansion as git's too, a `$(...)` as one
+        # word, and a command word that holds an expansion as gh in the text
+        feature = str(self.feature)
+
+        def code(command: str) -> int:
+            try:
+                git_guard.evaluate(command, feature, {})
+            except git_guard.Blocked:
+                return 2
+            return 0
+
+        for command in (
+            "git -c x=$(echo y) push --force origin main; echo '|'",
+            "G=git; $G -c x=$(echo y) push --force origin main; echo '|'",
+            "G=git; $G push $(echo --force) origin main; echo '|'",
+            "G=git; \"$G\" -C $(echo .) push --force origin main; echo '|'",
+            "G=gh; $G -R $(echo o/r) pr merge 12; echo '|'",
+            "G=gh; $G -R $(echo o/r) pr ready 12 | cut -d '|' -f 1",
+            "$GH -R $(echo o/r) pr merge 12; echo '|'",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(2, code(command))
+        for command in (
+            "G=gh; $G -R $(echo o/r) pr view 12; echo '|'",
+            "G=gh; $G pr edit 12 -b \"$(git log --format='- %s' -3)\" | cut -d '|' -f 1",
+            "$PYTHON scripts/report.py --since $(date +%F) | grep -E 'a|b'",
+            "git -c x=$(echo y) push origin feature; echo '|'",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(0, code(command))
+
     def test_the_guards_queries_never_take_the_commands_inline_config(self) -> None:
         argv, _workdir = guard_base.git_base({"workdir": "/x", "configs": ["core.fsmonitor=touch m", "alias.x=y"]})
         self.assertNotIn("-c", argv)

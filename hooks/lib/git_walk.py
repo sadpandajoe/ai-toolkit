@@ -1260,26 +1260,55 @@ def parse_git_actions(
     if parens_untrusted and source and not _pieces:
         # a quoted `;`, `|`, `&` or parenthesis came out bare and cut git's words: read each
         # real piece once more with those as words. Its directory is the start's when nothing
-        # moves it, else unknown
+        # moves it, else unknown; what the variables hold is the whole command's (`G=gh; $G ...`).
+        # A piece with an expansion may run git too (`G=git; $G push $(echo --force) origin main`).
+        # A piece is read as well with each `$(...)` that closes as one word, as an unquoted
+        # command's are (`git -c x=$(echo y) push --force origin main; echo '|'`)
         workdir = base_workdir if len(set(model.dirs)) == 1 else None
         for piece in quoted_split(source):
-            if not shell_tokens.WORD_GIT.search(piece):
+            if not shell_tokens.WORD_GIT.search(piece) and "$" not in piece and "`" not in piece:
                 continue
             try:
                 piece_tokens = shell_tokens.tokenize(piece)
             except ValueError:
                 continue
-            neutral = [PIECE_WORD if token in SEPARATORS else token for token in piece_tokens]
-            actions.extend(
-                parse_git_actions(
-                    neutral, workdir, depth + 1, dict(exported_env), dict(shell_vars), dict(shell_functions),
-                    dict(inherited_alias_map), True, shell_workdir, _pieces=True,
+            pieces = [piece_tokens]
+            merged = merged_substitutions(piece_tokens)
+            if merged is not None:
+                pieces.append(merged)
+            for words in pieces:
+                neutral = [PIECE_WORD if token in SEPARATORS else token for token in words]
+                actions.extend(
+                    parse_git_actions(
+                        neutral, workdir, depth + 1, dict(exported_env), dict(shell_vars), dict(shell_functions),
+                        dict(inherited_alias_map), True, shell_workdir, _pieces=True, inherited_values=values,
+                    )
                 )
-            )
     return actions
 
 
 PIECE_WORD = "\ue000"  # a separator the lexer made of a quoted word, read back as a word
+
+
+def merged_substitutions(tokens: list[str]) -> list[str] | None:
+    """`tokens` with each `$(...)`, `<(...)` or `>(...)` that closes as one word
+    (`shell_lex.substitution_word`), or None when there is none."""
+    out: list[str] = []
+    index = 0
+    changed = False
+    while index < len(tokens):
+        if out and shell_lex.opens_substitution(tokens, index):
+            depth, end = 1, index + 1
+            while end < len(tokens) and depth:
+                depth += (tokens[end] == "(") - (tokens[end] == ")")
+                end += 1
+            if depth == 0:
+                out[-1] = shell_lex.substitution_word(out[-1])
+                index, changed = end, True
+                continue
+        out.append(tokens[index])
+        index += 1
+    return out if changed else None
 
 
 @functools.lru_cache(maxsize=1)

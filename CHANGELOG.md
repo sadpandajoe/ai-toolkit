@@ -83,6 +83,11 @@
     follow (`G=$F`, an array, `read`). A push word glued to an expansion is
     read with it empty too (`git push origin main ${X}--force`). Pushing a tag
     through a substitution now blocks: push it by name;
+  - a command with a quoted operator, read again by its pieces: each keeps
+    what the command's variables hold, one with an expansion is read as git's,
+    a `$(...)` is one word, and a command word that holds an expansion is
+    read as gh in the text (`git -c x=$(echo y) push --force origin main;
+    echo '|'`, `G=gh; $G -R $(echo o/r) pr merge 12; echo '|'`);
   - brace words, expanded in bash's order (`git {push,origin} --force main`);
   - an expansion that may be git (`$GIT`, `$(which git)`), read by git's own
     rules. A commit behind one (`$GIT commit -m x`, `svn --username "$U"

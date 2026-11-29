@@ -6,6 +6,7 @@ from __future__ import annotations
 import re
 from typing import Iterator
 
+import gh_args
 import shell_tokens
 from git_rules import resolve_push_option
 
@@ -205,9 +206,13 @@ def untrusted_text_verbs(piece: str) -> Iterator[str]:
     """The gated verb of a `gh ... pr ... VERB` in a piece of text, quoting removed or not. Used
     when a quoted or escaped operator standing alone as a word came out as a bare one: it cuts a
     command in two (`gh pr -t ';' merge 12`) or hides a flag behind a redirection
-    (`gh >/dev/null pr -t '>' merge 12`), so no argv is trusted by itself."""
+    (`gh >/dev/null pr -t '>' merge 12`), so no argv is trusted by itself. A command word that
+    holds an expansion is read as gh, as `gh_verbs` reads it (`G=gh; $G -R $(x) pr merge 12`)."""
+    expansion_head = gh_args.has_expansion(piece_head(piece))
     for form in (piece, shell_tokens.unquoted(piece)):
         match = shell_tokens.words_in_order(form, shell_tokens.WORD_GH, shell_tokens.WORD_PR, UNTRUSTED_VERB)
+        if match is None and expansion_head:
+            match = shell_tokens.words_in_order(form, shell_tokens.WORD_PR, UNTRUSTED_VERB)
         if match:
             yield match.group(1)
             return

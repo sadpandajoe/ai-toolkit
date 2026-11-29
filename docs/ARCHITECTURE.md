@@ -151,7 +151,13 @@ checks nothing is visible in the record. Its known limits:
   credit, also as they stand, since a redirection may be a quoted word
   (`G=gh; $G pr -t '>' merge 12`, `git push -o '>' --force origin main`).
   git's words are also read in each real piece with the separators the lexer
-  made of quoted words kept as words (`git commit -m ';' --no-verify`). The
+  made of quoted words kept as words (`git commit -m ';' --no-verify`), and
+  again with each `$(...)` that closes as one word, as an unquoted command's
+  are (`git -c x=$(echo y) push --force origin main; echo '|'`). A piece keeps
+  what the command's variables hold, and one with an expansion is read as
+  well as one that names git (`G=git; $G push $(echo --force) origin main;
+  echo '|'`). In the text, a command word that holds an expansion is read as
+  gh, as the words are (`G=gh; $G -R $(echo o/r) pr merge 12; echo '|'`). The
   text is read
   in each piece cut where the shell really separates commands, without
   the quoted words that hold whitespace and without the words of an
