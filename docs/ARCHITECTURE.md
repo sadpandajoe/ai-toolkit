@@ -245,10 +245,11 @@ checks nothing is visible in the record. Its known limits:
   -I{}`, and the words `xargs` appends), and a variable the command sets in a
   way the guard cannot follow (`G=$F`, an array, `read`, `${F,,}`, `${!F}`,
   `$@` after `set`). So a tag pushed through a substitution (`git push origin
-  "v$(cat VERSION)"`) blocks, an accepted over-block: push it by name. Not
-  seen: a whole push option from the session environment (`git push origin
-  main $F`), and a variable set for later commands through a file the shell
-  sources at start;
+  "v$(cat VERSION)"`) and an unforced push to a placeholder (`xargs -I{} git
+  push origin {}`) block, accepted over-blocks: push it by name. Not seen: a
+  whole push option from the session environment (`git push origin main
+  $F`), the unreadable words of a push guessed twice (above), and a variable
+  set for later commands through a file the shell sources at start;
 - brace words are expanded in bash's order, sequences included, for the whole
   segment in both walkers (`git {push,origin} --force main`, `{gh,pr} merge 12`,
   `ma{i..i}n`); past 1,024 words a segment that names git or gh blocks. A

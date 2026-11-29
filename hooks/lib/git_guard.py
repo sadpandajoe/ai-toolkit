@@ -67,7 +67,9 @@ is never resolved.
 Known limits (a tripwire, not a shell sandbox): a word from the session environment that is a
 whole push option (`git push origin main $F`, `git push $F origin main`; glued to text it is read
 empty, so `git push origin main ${X}--force` blocks, and a word the command makes is read by its
-values or blocks: `F=--force; git push origin main $F`, `$(echo --force)`), a git alias defined
+values or blocks: `F=--force; git push origin main $F`, `$(echo --force)`), the words of a push
+guessed twice that the guard cannot read (git behind an expansion and its subcommand from one:
+`$X $(command -v gh) pr edit -b "$(...)"` is read by its literal words), a git alias defined
 in a file the hook cannot read, `gh api` writes other than merging, readying or opening a PR,
 and programs that run git themselves are not seen. Directory changes follow `shell_tokens`' rules (`cd`, `pushd`, `git -C`,
 `env -C`): `cd -`, `popd`, a bare `pushd`, a target the shell expands, a `cd` that may
