@@ -263,9 +263,11 @@ checks nothing is visible in the record. Its known limits:
   unknown-option rule, but a commit's known options and literal paths are
   still read (`$(which git) commit -a --bogus` stages a tracked state file).
   The words after it also block when they push with a force, delete or
-  no-verify flag or define an alias. Behind a command the guard does not know
-  (`setsid`, `caffeinate`, `flock x`, or an option's value it takes for the
-  command: `exec -a echo`), a later word that may start git (git with a git
+  no-verify flag or define an alias; a variable the command sets only to git
+  is git, read by git's rules (`G=git; $G push --force origin feature` is
+  allowed, as `git push --force origin feature` is). Behind a command the
+  guard does not know (`setsid`, `caffeinate`, `flock x`, or an option's
+  value it takes for the command: `exec -a echo`), a later word that may start git (git with a git
   command or an alias the repository configures, `setsid git ci`) is read as
   the command too; past 16 of them the command blocks. A push with a
   placeholder another program fills (`find ... -exec git push origin {}`,

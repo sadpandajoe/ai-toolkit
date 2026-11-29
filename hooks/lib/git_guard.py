@@ -724,9 +724,17 @@ def check_expanded_git(command: str, cwd: str) -> None:
     """A command name that is an expansion the guard cannot resolve (`$GIT push`, `$(which git)
     push`, `"$(command -v git)" push`) may be git: its words, read as git's, block when they define
     an alias or push with a force, delete or no-verify flag (`unseen_git`). A commit behind one is
-    the walker's to read, by git's own rules (`git_walk`'s maybe-git reading)."""
+    the walker's to read, by git's own rules (`git_walk`'s maybe-git reading). A variable the
+    command sets only to git is resolved: the walker reads it as git (`G=git; $G push --force
+    origin feature` is `git push`), and where the environment's value may stand instead (`(G=git);
+    $G`), that one is read as git as well."""
     if "$" not in command and "`" not in command:
         return
+    try:
+        tokens = shell_tokens.join_toplevel(shell_tokens.tokenize(command))
+        values = shell_values.assigned_values(tokens, getattr(tokens, "cleaned", "") or command)
+    except ValueError:
+        values = {}
     for found in walk_commands(command, cwd):
         if found.unresolved or not found.argv:
             continue
@@ -738,6 +746,9 @@ def check_expanded_git(command: str, cwd: str) -> None:
         for position, head in enumerate(argv):
             if is_git_executable(head) or (position and printing):
                 break  # from a `git` word on, the walker reads git's own words
+            value = values.get(shell_values.plain_variable(head) or "")
+            if value is not None and value.candidates and not value.unknown and all(map(is_git_executable, value.candidates)):
+                break  # `G=git; $G ...`: git, whose words the walker reads
             follows_expansion = position and shell_tokens.may_vanish(argv[position - 1])
             if ("$" in head or "`" in head) and not follows_expansion:
                 # one reading per run of words that may vanish: the first one's reads past the

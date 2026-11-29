@@ -3735,6 +3735,36 @@ class GitGuardHookTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(0, code(command))
 
+    def test_a_variable_set_only_to_git_is_git(self) -> None:
+        # the walker reads `$G` as git, so the words after it are no expansion's to guess at
+        feature = str(self.feature)
+
+        def code(command: str) -> int:
+            try:
+                git_guard.evaluate(command, feature, {})
+            except git_guard.Blocked:
+                return 2
+            return 0
+
+        for command in (
+            "G=git; $G push --force origin feature",
+            "G=git; $G push --force-with-lease origin feature",
+            "G=git; $G push -d origin feature-old",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(0, code(command))
+        for command in (
+            "G=git; $G push --force origin main",
+            "(G=git); $G push --force origin main",
+            "G=git; $G -c alias.x='!git push -f origin main' x",
+            "G=setsid; $G $GIT push --force origin main",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(2, code(command))
+        with self.assertRaises(git_guard.Blocked) as raised:
+            git_guard.evaluate("G=git; $G push --force origin main", feature, {})
+        self.assertIn("force-pushing main/master is not allowed", str(raised.exception))
+
     def test_the_guards_queries_never_take_the_commands_inline_config(self) -> None:
         argv, _workdir = guard_base.git_base({"workdir": "/x", "configs": ["core.fsmonitor=touch m", "alias.x=y"]})
         self.assertNotIn("-c", argv)
