@@ -3844,6 +3844,24 @@ class GitGuardHookTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(0, code(command))
 
+    def test_a_current_branch_substitution_glued_to_a_word_is_the_current_branch(self) -> None:
+        # `HEAD:$(git branch --show-current)`: the lexer leaves `HEAD:$` a word of its own
+        for command, repo, expected in (
+            ("git push origin HEAD:$(git rev-parse --abbrev-ref HEAD)", self.feature, 0),
+            ("git push origin HEAD:`git branch --show-current`", self.feature, 0),
+            ("git push -u origin HEAD:$(git symbolic-ref --short HEAD)", self.feature, 0),
+            ("git push --force origin HEAD:$(git branch --show-current)", self.clean, 2),
+            ("git push origin +HEAD:$(git branch --show-current)", self.clean, 2),
+            ("git push origin :$(git branch --show-current)", self.clean, 2),
+        ):
+            with self.subTest(command=command, repo=repo.name):
+                try:
+                    git_guard.evaluate(command, str(repo), {})
+                    code = 0
+                except git_guard.Blocked:
+                    code = 2
+                self.assertEqual(expected, code)
+
     def test_the_guards_queries_never_take_the_commands_inline_config(self) -> None:
         argv, _workdir = guard_base.git_base({"workdir": "/x", "configs": ["core.fsmonitor=touch m", "alias.x=y"]})
         self.assertNotIn("-c", argv)

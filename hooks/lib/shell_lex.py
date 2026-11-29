@@ -470,7 +470,8 @@ def join_toplevel(tokens: list[str]) -> list[str]:
     `$ ( git rev-parse --show-toplevel )` (`advance_dir` resolves it) and `$ ( git branch
     --show-current )` (the current branch, for `check_push`), and their backtick forms. The
     lexer breaks the unquoted forms at the parentheses (or the backticks' spaces); quoted,
-    they are already one word.
+    they are already one word. A word glued before one stays with it (`HEAD:$(git branch
+    --show-current)`).
     """
     joined = Tokens()
     joined.quoted_operators = getattr(tokens, "quoted_operators", False)
@@ -480,8 +481,9 @@ def join_toplevel(tokens: list[str]) -> list[str]:
     index = 0
     while index < len(tokens):
         for words, replacement in READ_SUBSTITUTIONS:
-            if tokens[index : index + len(words)] == words:
-                joined.append(replacement)
+            token = tokens[index]
+            if token.endswith(words[0]) and tokens[index + 1 : index + len(words)] == words[1:]:
+                joined.append(token[: len(token) - len(words[0])] + replacement)
                 index += len(words)
                 break
         else:

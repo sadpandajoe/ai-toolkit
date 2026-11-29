@@ -81,7 +81,8 @@
     `P=status true; git $P --force origin main`). A
     subcommand the guard cannot read (`git $(echo push)`, `git "$@"`) blocks,
     and so does a push word the guard cannot read: a substitution (`git push
-    origin main $(echo --force)`) other than the current branch's, a
+    origin main $(echo --force)`) other than the current branch's (glued to a
+    word too: `HEAD:$(git branch --show-current)`), a
     placeholder (`... | xargs git push origin main`), or a value it cannot
     follow (`G=$F`, an array, `read`). A push word glued to an expansion is
     read with it empty too (`git push origin main ${X}--force`). Pushing a tag

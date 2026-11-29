@@ -238,8 +238,8 @@ checks nothing is visible in the record. Its known limits:
   origin main ${X}--force`, `--for${X}ce`). A push word the guard cannot read
   blocks: a command substitution (`$(echo --force)`) other than one printing
   the current branch (`$(git branch --show-current)`, `$(git rev-parse
-  --abbrev-ref HEAD)`, `$(git symbolic-ref --short HEAD)`, or a variable set
-  only to one), a placeholder another program fills in (`find -exec`, `xargs
+  --abbrev-ref HEAD)`, `$(git symbolic-ref --short HEAD)`, glued to a word
+  too, `HEAD:$(git branch --show-current)`, or a variable set only to one), a placeholder another program fills in (`find -exec`, `xargs
   -I{}`, and the words `xargs` appends), and a variable the command sets in a
   way the guard cannot follow (`G=$F`, an array, `read`, `${F,,}`, `${!F}`,
   `$@` after `set`). So a tag pushed through a substitution (`git push origin
