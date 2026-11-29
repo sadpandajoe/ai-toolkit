@@ -170,6 +170,12 @@ SUBCOMMAND_UNREADABLE = (
     "array, the positional parameters after `set`, or a variable this command sets to a value it "
     "cannot read), and it may be a push or a commit with any flags. Write the git subcommand literally."
 )
+FOREIGN_TEXT_UNREADABLE = (
+    "this hands {shell} text with `(`, `$` or an exporting `set`, which {shell} reads by its own "
+    "grammar (a command substitution, an expression, a variable, an export) and the guard reads by "
+    "bash's, and the text pushes, commits or runs `gh pr`. Write the git or gh command with literal "
+    "words, or run it from bash."
+)
 VALUES_UNREADABLE = (
     "this command gives a variable more values than the guard reads, and one may be a push or a "
     "commit with any flags. Write the git command literally."
@@ -225,6 +231,12 @@ def hook_skip(action: dict, what: str) -> None:
     for name, skips in HOOK_SKIP_ENV:
         if name in env and skips(env[name]):
             raise block(f"git {what} with `{name}={env[name]}` skips the hooks the toolkit runs")
+        if name in env and re.search(r"[$`]|\$\{\}", env[name]):
+            # `HUSKY=$(echo 0)`, `HUSKY=$H`: a value the guard cannot read may be the one that skips
+            raise block(
+                f"git {what} with `{name}` set to a value the guard cannot read (`{name}={env[name]}`), "
+                f"which may skip the hooks the toolkit runs. Leave `{name}` out of the command."
+            )
 
 
 def commit_staging(action: dict, args: list[str]) -> list[str]:

@@ -131,27 +131,31 @@ def decoded_command(text: str) -> str:
 
 def pwsh_text(name: str, rest: list[str]) -> str | None:
     """The command pwsh's own words give it, or None (a `-File` script, or none). Parameters are
-    read case-insensitively and by prefix, so anything that may be `-Command` is."""
+    read case-insensitively and by prefix, so anything that may be `-Command` is, wherever it
+    stands: no earlier word is taken for a value that would swallow it (`-Interactive -Command`,
+    a switch read as `-InputFormat`), which can only read more."""
+    for index, word in enumerate(rest):
+        parameter = word.lstrip("-").lower() if word.startswith("-") and word != "-" else ""
+        if not parameter:
+            continue
+        if "command".startswith(parameter):
+            return " ".join(rest[index + 1 :])  # every later word is the command
+        if "commandwithargs".startswith(parameter) or parameter == "cwa":
+            return rest[index + 1] if index + 1 < len(rest) else None
+        if "encodedcommand".startswith(parameter) or parameter == "ec":
+            return decoded_command(rest[index + 1]) if index + 1 < len(rest) else None
+    if name not in WINDOWS_POWERSHELL:
+        return None  # pwsh: a plain word is a script file, as `-File`'s is
     index = 0
     while index < len(rest):
         word = rest[index]
         index += 1
         if not word.startswith("-") or word == "-":
-            if name in WINDOWS_POWERSHELL:
-                return " ".join(rest[index - 1 :])  # Windows PowerShell: the words are `-Command`'s
-            return None  # pwsh: a script file
+            return " ".join(rest[index - 1 :])  # Windows PowerShell: the words are `-Command`'s
         parameter = word.lstrip("-").lower()
-        if not parameter:
-            continue
-        if "command".startswith(parameter):
-            return " ".join(rest[index:])  # every later word is the command
-        if "commandwithargs".startswith(parameter) or parameter == "cwa":
-            return rest[index] if index < len(rest) else None
-        if "encodedcommand".startswith(parameter) or parameter == "ec":
-            return decoded_command(rest[index]) if index < len(rest) else None
-        if "file".startswith(parameter):
+        if parameter and "file".startswith(parameter):
             return None
-        if any(full.startswith(parameter) or parameter.startswith(full) for full in PWSH_VALUE):
+        if parameter and any(full.startswith(parameter) or parameter.startswith(full) for full in PWSH_VALUE):
             index += 1
     return None
 

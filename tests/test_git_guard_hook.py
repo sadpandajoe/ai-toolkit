@@ -3922,6 +3922,164 @@ class GitGuardHookTests(unittest.TestCase):
         tokens = shell_tokens.tokenize("read -r a; git tag b; printf -vc x; declare -n d=e; trap 'unset f' EXIT")
         self.assertEqual({"a", "c", "d", "e", "f"}, shell_values.token_writes(tokens, {"a", "b", "c", "d", "e", "f"}))
 
+    def verdicts(self, rows: tuple, repo: Path | None = None) -> None:
+        """Each (command, expected code) evaluated in `repo` (the feature checkout by default)."""
+        for command, expected in rows:
+            with self.subTest(command=command):
+                try:
+                    git_guard.evaluate(command, str(repo or self.feature), {})
+                    code = 0
+                except git_guard.Blocked:
+                    code = 2
+                self.assertEqual(expected, code)
+
+    def test_git_config_and_pwsh_options_are_read_as_those_programs_read_them(self) -> None:
+        # git takes a long option by a unique prefix and `-t` for `--type`; pwsh's `-Command` is
+        # read wherever it stands, so a switch before it cannot swallow it
+        self.verdicts(
+            (
+                ("git config --unset-a core.hooksPath", 2),
+                ("git config --fil .git/config core.hooksPath /dev/null", 2),
+                ("git config -t path core.hooksPath /dev/null && git commit -m x", 2),
+                ("git config -tpath core.hooksPath /dev/null", 2),
+                ("git config --remove-s core", 2),
+                ("git config --rename-s core kore", 2),
+                ("git config --fil .git/config commit.gpgsign false", 2),
+                ("git config --get-reg hooks", 0),
+                ("git config --li", 0),
+                ("git config --unse core.hooksPath", 0),  # ambiguous: git refuses it
+                ("pwsh -Interactive -Command 'git push -f origin main'", 2),
+                ("pwsh -i -c 'git push -f origin main'", 2),
+                ("pwsh -Inter -Command 'gh pr merge 12'", 2),
+                ("pwsh -InputFormat Text -c 'Write-Host hi'", 0),
+                ("pwsh -NoProfile -File x.ps1", 0),
+            )
+        )
+
+    def test_an_empty_expansion_in_a_config_key_is_read(self) -> None:
+        # `core.hooks${X}Path` may be `core.hooksPath`
+        self.verdicts(
+            (
+                ("git -c core.hooks${X}Path=/dev/null commit -m x", 2),
+                ("git -c ${X}core.hooksPath=/dev/null commit -m x", 2),
+                ("git --config-env=core.hooks${X}Path=E commit -m x", 2),
+                ("git config core.hooks${X}Path /dev/null", 2),
+                ('git -c user.name="$N" commit -m x', 0),
+            )
+        )
+
+    def test_words_another_program_fills_in_are_unread(self) -> None:
+        # behind xargs (any replace string), `parallel` and `fd -x`, git's words hold what they add
+        self.verdicts(
+            (
+                ("xargs -I X git push X origin main <<< --force", 2),
+                ("echo --force | xargs -I % git push % origin main", 2),
+                ("echo :main | xargs -I@ git push origin @", 2),
+                ("echo --force | xargs --replace=R git push R origin main", 2),
+                ("echo --force | xargs -i git push {} origin main", 2),
+                ("echo PLAN.md | xargs -I % git add % && git commit -m x", 2),
+                ("echo PLAN.md | xargs -I % sh -c 'git add %' && git commit -m x", 2),
+                ("fd PLAN -x git add && git commit -m x", 2),
+                ("echo PLAN.md | parallel git add && git commit -m x", 2),
+                ("git diff --name-only main | xargs npx prettier --write && git add -u && git commit -m fmt", 0),
+                ("echo x | xargs -I {} git log -1 {}", 0),
+                ("fd -e py -x black", 0),
+            )
+        )
+
+    def test_positional_parameters_the_call_cannot_say_are_unread(self) -> None:
+        # after `shift`, in an operator form or behind `${!#}`, `$1` is no word the guard can name
+        self.verdicts(
+            (
+                ("f() { shift; git push $1 origin main; }; f x --force", 2),
+                ("sh -c 'shift; git push $1 origin main' _ x --force", 2),
+                ("f() { git push origin main ${1:-x}; }; f --force", 2),
+                ("f() { git push origin main ${@:1}; }; f --force", 2),
+                ("f() { git push origin main ${!#}; }; f --force", 2),
+                ("f() { git push $1 origin main; }; f $(echo --force)", 2),
+                ("f() { git push $1; }; f '--force origin main'", 2),
+                ("f() { git commit -m \"$1\" && git push origin \"$2\"; }; f 'fix: thing' feature", 0),
+                ('push() { git push origin "$1"; }; push "$BRANCH"', 0),
+                ("f() { git log --oneline -n ${1:-5}; }; f", 0),
+            )
+        )
+
+    def test_a_variable_set_only_to_git_behind_a_command_the_guard_does_not_know_is_git(self) -> None:
+        self.verdicts(
+            (
+                ("G=git; P=push; setsid $G $P --force origin main", 2),
+                ("G=git; P=commit; setsid $G $P --no-verify -m x", 2),
+                ("G=git; setsid $G $(echo push) --force origin main", 2),
+                ("G=git; setsid $G status", 0),
+            )
+        )
+
+    def test_hook_and_config_variables_set_where_the_guard_cannot_follow_them_block(self) -> None:
+        # an export before the value, a write in a body, `eval` text, a builtin, `for`, an append,
+        # a shell started with allexport, a value or a name the guard cannot read
+        self.verdicts(
+            (
+                ("export HUSKY; HUSKY=0; git commit -m x", 2),
+                ("declare -x HUSKY; HUSKY=0; git commit -m x", 2),
+                ("export SKIP; SKIP=lint; git push origin feature", 2),
+                ("eval 'export HUSKY=0'; git commit -m x", 2),
+                ("f() { HOME=/tmp/h; }; f; git commit -m x", 2),
+                ("printf -v HOME %s /tmp/h; git commit -m x", 2),
+                ("read -r HOME <<< /tmp/h; git commit -m x", 2),
+                ("for HOME in /tmp/h; do git commit -m x; done", 2),
+                ("HOME+=/x; git commit -m x", 2),
+                ("bash -a -c 'HUSKY=0; git commit -m x'", 2),
+                ("sh -ac 'HUSKY=0; git commit -m x'", 2),
+                ("HUSKY=$(echo 0) git commit -m x", 2),
+                ("H=0; HUSKY=$H git commit -m x", 2),
+                ("E=HUSKY=0; env $E git commit -m x", 2),
+                ("A=HUSKY; export $A=0; git commit -m x", 2),
+                ("env HUSKY${X}=0 git commit -m x", 2),
+                ("HUSKY=0; git commit -m x", 0),
+                ("set -a; . .env; set +a; git commit -m x", 0),
+                ("HUSKY=0 npm test && git commit -m x", 0),
+                ("env X=1 $(which git) push origin feature", 0),
+                ("env $(cat .env) git commit -m x", 0),
+            )
+        )
+
+    def test_a_command_word_a_variable_holds_that_runs_text_is_read(self) -> None:
+        self.verdicts(
+            (
+                ("X=eval; $X 'git push -f origin main'", 2),
+                ("X=eval; $X 'gh pr merge 12'", 2),
+                ("X=env; $X -S 'git push -f origin main'", 2),
+                ("X=trap; $X 'git push -f origin main' EXIT", 2),
+                ("X=eval; $X 'echo hi'", 0),
+            )
+        )
+
+    def test_an_alias_the_command_writes_is_read_when_it_runs(self) -> None:
+        self.verdicts(
+            (
+                ("git config alias.ci 'commit -n' && git ci -m x", 2),
+                ("git config --global alias.zz 'commit --no-verify'; git zz -m x", 2),
+                ("git config alias.CI 'commit -n'; git ci -m x", 2),
+                ("git config --unset alias.ci && git ci -m x", 2),
+                ("git config alias.st status && git st", 0),
+                ("git config alias.st status", 0),
+            )
+        )
+
+    def test_fish_and_pwsh_text_in_their_own_grammar_with_a_push_or_commit_blocks(self) -> None:
+        self.verdicts(
+            (
+                ("fish -c 'git push --force origin (echo main)'", 2),
+                ("fish -c 'git commit (echo --no-verify) -m x'", 2),
+                ("fish -c 'set -x HUSKY 0; git commit -m x'", 2),
+                ("pwsh -c \"git push --force origin ('ma'+'in')\"", 2),
+                ("pwsh -c '$f=\"--force\"; git push $f origin main'", 2),
+                ("fish -c 'git status; and git commit -m x'", 0),
+                ("pwsh -c 'git push origin feature'", 0),
+                ("fish -c 'set -l x 1; git log -1'", 0),
+            )
+        )
+
     def test_a_piece_read_again_keeps_the_current_branch_substitution(self) -> None:
         # a quoted operator makes the guard read each piece again: the current branch's
         # substitution is still the current branch there

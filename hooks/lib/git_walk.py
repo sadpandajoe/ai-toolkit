@@ -20,7 +20,7 @@ import shell_dirs
 import shell_lex
 import shell_payloads
 import shell_values
-from git_rules import BRACES_UNREADABLE, ENV_CLEARED, GIT_UNREADABLE_MAYBE, LATER_GIT_UNREADABLE, SUBCOMMAND_UNREADABLE, UNREAD_CONFIG_ENV, UNSET, VALUES_UNREADABLE, unread_config_source
+from git_rules import BRACES_UNREADABLE, ENV_CLEARED, FOREIGN_TEXT_UNREADABLE, GIT_UNREADABLE_MAYBE, HOOK_SKIP_ENV, LATER_GIT_UNREADABLE, SUBCOMMAND_UNREADABLE, UNREAD_CONFIG_ENV, UNSET, VALUES_UNREADABLE, unread_config_source
 
 
 SHELL_KEYWORDS = {"if", "then", "do", "else", "elif", "while", "until", "for", "select", "case", "!", "{"}
@@ -37,9 +37,105 @@ GIT_COMMANDS = shell_tokens.GIT_ENTRY_POINTS | {"stage", "send-pack"}
 # no query takes, is `set -a` (`set -o allexport`): every later plain assignment is exported.
 EXPORTED_NAMES = frozenset(UNREAD_CONFIG_ENV)
 ALLEXPORT = "\x00allexport"
+EXPORT_MARK = "\x00export:"  # `export NAME` before NAME has a value: a later `NAME=v` is exported
 DECLARING = {"declare", "typeset", "local", "readonly"}
-XARGS_PLACING = ("-I", "-i", "-J", "--replace")  # xargs puts its stdin's words where a marker stands
-STDIN_WORD = "{}"  # the words xargs appends, read as the placeholder `find -exec` fills
+STDIN_WORD = "{}"  # the words xargs appends or puts where its replace string stands, read as `find -exec`'s
+PLACING_RUNNERS = {"parallel", "fd", "fdfind"}  # run a command with words they add (`fd -x git add`)
+# the variables that tell a hook manager to skip hooks, or move git's config: set where the walker
+# does not carry them to git (`env_write_doubt`), a commit or push may skip its hooks
+# a command word that runs text or the words after it, read as the command when a variable holds it
+REREAD_HEADS = (
+    shell_tokens.SHELLS | shell_payloads.PWSH | shell_tokens.WRAPPERS | {"eval", "env", "trap", "source", ".", "builtin", "fish"}
+)
+FOREIGN_GIT_VERB = re.compile(r"\b(push|commit)\b")
+FISH_EXPORT = re.compile(r"(?:^|[;&|\s])set\s+(?:-\w+\s+)*(?:-\w*x\w*|--export)\b")
+FOREIGN_GH_VERB = re.compile(r"\b(ready|merge|create|new|revert)\b")
+SENSITIVE_ENV = frozenset(name for name, _skips in HOOK_SKIP_ENV) | frozenset(UNREAD_CONFIG_ENV)
+DOUBTED_SUBCOMMANDS = {"commit", "push", "merge", "am", "rebase", "pull", "cherry-pick", "revert"}
+HEAD_RESETS = {"{", "}", "()", "!", "then", "do", "else", "elif", "if", "while", "until", "time"}  # a command word follows
+MODELED_WRITERS = {"unset", "declare", "typeset", "local", "readonly"}  # read by the walker at the top level
+BUILT_NAME = re.compile(r"\b(?:export|declare|typeset|local|readonly|env)\s[^;&|\n]*[$`]")
+ENV_VALUE_WORDS = {"-u", "-C", "-S", "-P", "-a", "--unset", "--chdir", "--split-string", "--argv0"}
+
+
+def env_write_doubt(tokens: list[str], values: dict) -> str | None:
+    """How the command may set a hook or config variable (`SENSITIVE_ENV`) where the walker does not
+    carry it to git, or None: an operand of a builtin that assigns (`read -r HOME`, `printf -v
+    HOME`), a `for` name, an append, an assignment that is neither a top-level statement nor a prefix
+    (`f() { HOME=/x; }; f`, a branch, a group), an assignment or export in `eval` or `trap` text, or a
+    name built by an expansion behind `export` or `declare` (`export $A=0`), or behind `env` a variable
+    the command sets to an assignment or to what the guard cannot read (`E=HUSKY=0; env $E git`)."""
+    text = " ".join(tokens)
+    if not any(name in text for name in SENSITIVE_ENV) and not BUILT_NAME.search(text):
+        return None  # no such variable named, and no name an expansion builds
+    names = set(SENSITIVE_ENV)
+    top = shell_values.top_level_flags(tokens)
+    count = len(tokens)
+    # the builtins the walker reads where they stand at the top level (`unset HOME`, `declare -x
+    # HOME=/x`): their segments are left out of the builtin scan
+    scanned: list[str] = []
+    head: str | None = None
+    for index, token in enumerate(tokens):
+        if token in SEPARATORS or token in HEAD_RESETS:
+            head = None
+        elif head is None and not shell_values.ASSIGNMENT.match(token):
+            head = token
+        modeled = head in MODELED_WRITERS and top[index]
+        scanned.append(";" if modeled and token not in SEPARATORS else token)
+    written = shell_values.token_writes(scanned, names, nested=False)
+    if written:
+        return f"`{sorted(written)[0]}` written by a builtin such as `read` or `printf -v`, or below the top level"
+    head = None
+    for index, token in enumerate(tokens):
+        if token in SEPARATORS or token in HEAD_RESETS:
+            head = None
+            continue
+        match = shell_values.ASSIGNMENT.match(token)
+        if match and match.group(1) in names:
+            if match.group(2):
+                return f"an append to `{match.group(1)}`"
+            if "$" in match.group(3) or "`" in match.group(3):
+                # `HUSKY=$(echo 0) git commit`: the lexer cuts the prefix from its command at the `(`
+                return f"`{match.group(1)}` set to a value the guard cannot read"
+            if shell_values.command_position(tokens, index):
+                after = index + 1
+                while after < count and tokens[after] not in SEPARATORS and shell_values.ASSIGNMENT.match(tokens[after]):
+                    after += 1
+                prefix = after < count and tokens[after] not in SEPARATORS
+                if not prefix and not top[index]:
+                    return f"`{match.group(1)}` set in a function, group, branch or subshell"
+            elif head in MODELED_WRITERS | {"export"} and not top[index]:
+                return f"`{match.group(1)}` exported in a function, group, branch or subshell"
+        if head is None and not shell_values.ASSIGNMENT.match(token) and token not in SEPARATORS:
+            head = token
+        if token == "for" and index + 1 < count and tokens[index + 1] in names:
+            return f"`{tokens[index + 1]}` set by `for`"
+        if not shell_values.command_position(tokens, index):
+            continue
+        end = segment_end_index(tokens, index + 1)
+        if token in {"eval", "trap"}:
+            for word in tokens[index + 1 : end]:
+                sub = shell_tokens_or_empty(word)
+                if shell_values.token_writes(sub, names) or any(
+                    (shell_values.ASSIGNMENT.match(t) and shell_values.ASSIGNMENT.match(t).group(1) in names) or (t in names and k and sub[k - 1] == "export")
+                    for k, t in enumerate(sub)
+                ):
+                    return f"a hook or config variable set in `{token}` text"
+        if token in {"export", "declare", "typeset", "local", "readonly", "env"}:
+            words = tokens[index + 1 : end]
+            for k, word in enumerate(words):
+                name = word.split("=", 1)[0]
+                glued = "=" in word and ("$" in name or "`" in name)
+                held = values.get(shell_values.plain_variable(word) or "")
+                bare = (
+                    token == "env" and "=" not in word and held is not None and (not k or words[k - 1] not in ENV_VALUE_WORDS)
+                    and (held.unknown or any("=" in candidate for candidate in held.candidates))
+                )
+                if glued or bare:
+                    return f"a variable name built by an expansion after `{token}` (`{word}`)"
+                if token == "env" and not word.startswith("-") and "=" not in word:
+                    break  # the command env runs
+    return None
 
 
 def subcommand_readings(word: str, shell_vars: dict, values: dict | None = None) -> list[str]:
@@ -94,7 +190,7 @@ def substitution_close(tokens: list[str], start: int, end: int) -> int | None:
     return None
 
 
-def may_run_git(tokens: list[str], j: int, end: int, aliases: frozenset = frozenset()) -> bool:
+def may_run_git(tokens: list[str], j: int, end: int, aliases: frozenset = frozenset(), git_names: frozenset = frozenset()) -> bool:
     """Whether the word at token `j`, behind a command the guard does not know, may start a
     command that runs git: git followed by a git command or a configured alias (`setsid git push`,
     `setsid git ci`; `pytest -k git tests` names none), a dashed entry point (`git-push`), an
@@ -107,7 +203,8 @@ def may_run_git(tokens: list[str], j: int, end: int, aliases: frozenset = frozen
         close = substitution_close(tokens, j, end)
         k = git_word_after(tokens, close + 1, end) if close is not None else end
         return k < end and tokens[k] in (git_command_names() or GIT_COMMANDS)
-    if is_git_executable(word) or (("$" in word or "`" in word) and "git" in shell_tokens.may_be(word, {"git"})):
+    known = shell_values.plain_variable(word) in git_names  # `G=git; setsid $G $P ...`: git
+    if known or is_git_executable(word) or (("$" in word or "`" in word) and "git" in shell_tokens.may_be(word, {"git"})):
         k = git_word_after(tokens, j + 1, end)
         defines_alias = any("alias." in t.lower() for t in tokens[j + 1 : k])  # `-c alias.x=`, `--config-env=alias.x=V`
         expanded = k < end and ("$" in tokens[k] or "`" in tokens[k] or ("{" in tokens[k] and "," in tokens[k]))
@@ -150,10 +247,14 @@ def configs_from_env(env: dict[str, str]) -> list[str]:
 
 
 def register_config(action: dict, raw_config: str) -> None:
-    action["configs"].append(raw_config)
+    """A `-c KEY=VALUE` (or `--config-env`) of the action; a key with an expansion is registered in
+    each form it may come out as too (`-c core.hooks${X}Path=/dev/null`)."""
     key, value = config_pair(raw_config)
-    if key.lower().startswith("alias."):
-        action["aliases"][key.split(".", 1)[1]] = "commit --no-verify" if value == "<config-env>" else value
+    forms = [key] + (sorted(shell_lex.residues(key) - {key}) if "$" in key or "`" in key else [])
+    for form in forms:
+        action["configs"].append(f"{form}={value}" if "=" in raw_config else form)
+        if form.lower().startswith("alias."):
+            action["aliases"][form.split(".", 1)[1]] = "commit --no-verify" if value == "<config-env>" else value
 
 
 def shell_tokens_or_empty(command_text: str) -> list[str]:
@@ -199,7 +300,7 @@ POSITIONAL_USE = re.compile(r"\$\{([1-9][0-9]*)\}|\$([1-9])")
 
 
 def expand_positional_tokens(
-    tokens: list[str], positional: list[str], every: bool = False, split_star: bool = False
+    tokens: list[str], positional: list[str], every: bool = False, split_star: bool = False, split_values: bool = False
 ) -> list[str]:
     """A function body with the call's words for its positional parameters: `$@` as the words and
     `$*` as one word (`split_star`: as the words, which bash does unquoted); with `every`, also each
@@ -213,13 +314,22 @@ def expand_positional_tokens(
         return positional[number - 1] if number <= len(positional) else match.group(0)
 
     for token in tokens:
+        reference = POSITIONAL_REF.match(token) if split_values else None
         if token in {"$@", "${@}"} or (split_star and token in {"$*", "${*}"}):
             expanded.extend(positional)
         elif token in {"$*", "${*}"}:
             expanded.append(" ".join(positional))
+        elif reference and int(reference.group(1) or reference.group(2)) <= len(positional):
+            # an unquoted `$1` the call gives words with spaces (`f '--force origin main'`): split
+            expanded.extend(positional[int(reference.group(1) or reference.group(2)) - 1].split())
         else:
             expanded.append(POSITIONAL_USE.sub(given, token) if every and "$" in token else token)
     return expanded
+
+
+# what makes a body's positional parameters other than the call's words where they stand: `shift`,
+# an operator form (`${1:-x}`, `${@:2}`, `${@: -1}`), an indirect one (`${!#}`), `set --` (read apart)
+POSITIONAL_DOUBT = re.compile(r"(?:^|[\s;&|({])shift(?:$|[\s;&|)}])|\$\{(?:[1-9][0-9]*|[@*])[:\-=+?#%/^,]|\$\{!")
 
 
 POSITIONAL_REF = re.compile(r"^\\?\$(?:([1-9])|\{([1-9][0-9]*)\})$")
@@ -581,12 +691,17 @@ def parse_git_actions(
     def exported(name: str) -> bool:
         """Whether a plain assignment of `name` reaches the commands after it: a name the session
         exports (`EXPORTED_NAMES`), one this command exported, or any under `set -a`."""
-        return name in EXPORTED_NAMES or name in exported_env or ALLEXPORT in exported_env
+        return name in EXPORTED_NAMES or name in exported_env or EXPORT_MARK + name in exported_env or ALLEXPORT in exported_env
 
     def shell_dir() -> str | None:
         return current_workdir if shell_workdir is SAME else shell_workdir  # type: ignore[return-value]
 
-    def recurse(sub_tokens: list[str], workdir: str | None, env: dict, shell: object = SAME) -> list[dict]:
+    def recurse(
+        sub_tokens: list[str], workdir: str | None, env: dict, shell: object = SAME, positional_unknown: bool = False
+    ) -> list[dict]:
+        """`sub_tokens` walked as a command of this one; with `positional_unknown`, its positional
+        parameters hold what the guard cannot read (`shift` in a body: `POSITIONAL_DOUBT`)."""
+        unknown_positional = {shell_values.POSITIONAL: shell_values.Value(frozenset(), True)}
         return parse_git_actions(
             sub_tokens,
             workdir,
@@ -597,7 +712,7 @@ def parse_git_actions(
             dict(inherited_alias_map),
             parens_untrusted,
             shell_workdir if shell is SAME else shell,
-            inherited_values=values,
+            inherited_values={**values, **unknown_positional} if positional_unknown else values,
         )
 
     def later_git(start: int) -> list[dict]:
@@ -607,12 +722,20 @@ def parse_git_actions(
         blocks."""
         end = command_end_index(tokens, start + 1)
         aliases = configured_aliases(new_action(current_workdir, inherited_alias_map, env_assignments, parens_untrusted, shell_dir()))
-        starts = [j for j in range(start + 1, end) if may_run_git(tokens, j, end, aliases)]
+        git_names = frozenset(
+            name for name, value in values.items()
+            if value.candidates and not value.unknown and all(map(is_git_executable, value.candidates))
+        )
+        starts = [j for j in range(start + 1, end) if may_run_git(tokens, j, end, aliases, git_names)]
         if len(starts) > LATER_GIT_LIMIT:
             return [unreadable_action(LATER_GIT_UNREADABLE)]
         found: list[dict] = []
+        placing = shell_tokens.head_name(tokens[start]) in PLACING_RUNNERS
         for j in starts:
-            found.extend(recurse(tokens[j:end], current_workdir, dict(env_assignments)))
+            for action in recurse(tokens[j:end], current_workdir, dict(env_assignments)):
+                if placing and action.get("subcommand") and not action.get("unreadable"):
+                    action = {**action, "args": list(action.get("args", [])) + [STDIN_WORD]}
+                found.append(action)
         return found
 
     maybe_starts = [0]
@@ -833,6 +956,8 @@ def parse_git_actions(
                         exported_env[key] = value
                 elif exporting and word in shell_vars:
                     exported_env[word] = shell_vars[word]
+                elif exporting and shell_values.NAME_WORD.fullmatch(word):
+                    exported_env[EXPORT_MARK + word] = "1"  # `declare -x HUSKY; HUSKY=0`
             env_assignments = dict(exported_env)
             command_start = False
             i = segment_end
@@ -849,6 +974,8 @@ def parse_git_actions(
                     exported_env[key] = value
                 elif export_token in shell_vars:
                     exported_env[export_token] = shell_vars[export_token]
+                elif not unexport and shell_values.NAME_WORD.fullmatch(export_token):
+                    exported_env[EXPORT_MARK + export_token] = "1"  # `export HUSKY; HUSKY=0`
             env_assignments = dict(exported_env)
             command_start = False
             i = segment_end
@@ -868,10 +995,10 @@ def parse_git_actions(
             rest = shell_tokens.skip_options(
                 os.path.basename(token), tokens[i + 1 : segment_end], shell_tokens.Effects()
             )
-            if os.path.basename(token) == "xargs" and not any(
-                word.startswith(XARGS_PLACING) for word in tokens[i + 1 : segment_end - len(rest)]
-            ):
-                stdin_words[0] = True  # no `-I {}`/`-J`: the words read from stdin go last
+            if os.path.basename(token) == "xargs":
+                # the words read from stdin go last, or where a replace string stands, which any
+                # word of git's may hold (`-I %`, `-IX`, `--replace=R`): either way an unread word
+                stdin_words[0] = True
             i = segment_end - len(rest)
             continue
         if command_start and token in {"cd", "pushd", "popd"}:  # the directory model follows it
@@ -913,6 +1040,16 @@ def parse_git_actions(
         ):  # `bash`, `/bin/sh`, `dash`, `fish`, `pwsh` (not `ssh`: its words are a remote command, read as words)
             segment_end = segment_end_index(tokens, i + 1)
             picked = None  # the payload this loop reads; the helper's reading is added when it differs
+            shell_start = len(actions)
+            shell_env = dict(env_assignments)
+            for k in range(i + 1, segment_end):  # `bash -a -c`, `sh -ac`, `bash -o allexport -c`: exported
+                flag = tokens[k]
+                if not flag.startswith("-") or flag.startswith("--") or flag == "-":
+                    break
+                if "a" in flag[1:] or (flag == "-o" and tokens[k + 1 : k + 2] == ["allexport"]):
+                    shell_env[ALLEXPORT] = "1"
+                if "c" in flag[1:]:
+                    break
             j = i + 1
             while j < segment_end:
                 shell_arg = tokens[j]
@@ -927,26 +1064,47 @@ def parse_git_actions(
                         positional = tokens[command_index + 1 : segment_end]
                         split = positional_split(shell_tokens_or_empty(picked), positional[1:])
                         if split is not None:
-                            actions.extend(recurse(split, current_workdir, dict(env_assignments), None))
+                            actions.extend(recurse(split, current_workdir, dict(shell_env), None))
                         actions.extend(
                             recurse(
                                 expand_shell_payload(tokens[command_index], positional),
                                 current_workdir,
-                                dict(env_assignments),
+                                dict(shell_env),
                                 None,  # the outer shell may have expanded a `$(...)` in the payload
                             )
                         )
+                        if POSITIONAL_DOUBT.search(picked):
+                            # `sh -c 'shift; git push $1 origin main' _ x --force`
+                            actions.extend(
+                                recurse(shell_tokens_or_empty(picked), current_workdir, dict(shell_env), None, positional_unknown=True)
+                            )
                     break
                 j += 1
             script = shell_payloads.shell_script(shell_tokens.drop_redirections(tokens[i:segment_end]))
             if script is not None and script[0] != picked:
                 # bash's own reading of its options (`bash -c -x 'cmd'`), and fish's and pwsh's text
                 actions.extend(
-                    recurse(expand_shell_payload(script[0], script[1]), current_workdir, dict(env_assignments), None)
+                    recurse(expand_shell_payload(script[0], script[1]), current_workdir, dict(shell_env), None)
                 )
                 split = positional_split(shell_tokens_or_empty(script[0]), script[1][1:])
                 if split is not None:
-                    actions.extend(recurse(split, current_workdir, dict(env_assignments), None))
+                    actions.extend(recurse(split, current_workdir, dict(shell_env), None))
+            shell_name = shell_tokens.head_name(token)
+            foreign = script[0] if script is not None and (shell_name == "fish" or shell_name in shell_payloads.PWSH) else ""
+            fish_export = shell_name == "fish" and FISH_EXPORT.search(foreign)  # `set -x HUSKY 0`: exported
+            if ("(" in foreign or "$" in foreign or fish_export) and (
+                shell_tokens.words_in_order(foreign, shell_tokens.WORD_GIT, FOREIGN_GIT_VERB)
+                or shell_tokens.words_in_order(foreign, shell_tokens.WORD_GH, shell_tokens.WORD_PR, FOREIGN_GH_VERB)
+            ):
+                # `fish -c 'git push --force origin (echo main)'`, `pwsh -c "... ('ma'+'in')"`
+                actions.append(unreadable_action(FOREIGN_TEXT_UNREADABLE.format(shell=shell_name)))
+            if stdin_words[0]:
+                # behind xargs, its replace string may stand in the text too (`xargs -I % sh -c 'git add %'`)
+                actions[shell_start:] = [
+                    {**action, "args": list(action.get("args", [])) + [STDIN_WORD]}
+                    if action.get("subcommand") and not action.get("unreadable") else action
+                    for action in actions[shell_start:]
+                ]
             command_start = False
             i = segment_end
             continue
@@ -1032,7 +1190,11 @@ def parse_git_actions(
             else:
                 held = shell_vars.get(shell_values.plain_variable(token) or "")
                 # one word, the one `shell_vars` holds, is read by the readings below
-                read = [value for value in sorted(head_value.candidates) if value != held or WHITESPACE.search(value)]
+                read = [
+                    value for value in sorted(head_value.candidates)
+                    # (a command that runs text or words is read as one too: `X=eval; $X '...'`)
+                    if value != held or WHITESPACE.search(value) or shell_tokens.head_name(value) in REREAD_HEADS
+                ]
                 if read:
                     rest = [shlex.quote(word) for word in tokens[i + 1 : seg_end(i + 1)]]
                 for candidate in read:
@@ -1103,7 +1265,11 @@ def parse_git_actions(
                 actions.extend(recurse(shell_tokens_or_empty(body), current_workdir, dict(exported_env)))
         if command_start and token in shell_functions:
             segment_end = segment_end_index(tokens, i + 1)
-            positional = tokens[i + 1 : segment_end]
+            # the call's words, each substitution one word (`f $(echo --force)` gives `$1` one)
+            positional = git_words(tokens, i, parens_untrusted)[0][1:]
+            if POSITIONAL_DOUBT.search(" ".join(shell_functions[token])):
+                # `f() { shift; git push $1 origin main; }`: the guard cannot say which word `$1` is
+                actions.extend(recurse(shell_functions[token], current_workdir, dict(env_assignments), positional_unknown=True))
             function_tokens = expand_positional_tokens(shell_functions[token], positional)
             # (a prefix assignment is in the function's environment: `HUSKY=0 f`)
             actions.extend(recurse(function_tokens, current_workdir, dict(env_assignments)))
@@ -1111,7 +1277,7 @@ def parse_git_actions(
             if given != function_tokens:
                 # `f() { git push $1 origin main; }; f --force`: each `$N` the call gives, where it stands
                 actions.extend(recurse(given, current_workdir, dict(env_assignments)))
-            split = expand_positional_tokens(shell_functions[token], positional, every=True, split_star=True)
+            split = expand_positional_tokens(shell_functions[token], positional, every=True, split_star=True, split_values=True)
             if split != given:
                 # `f() { git push $*; }; f --force origin main`: `$*` split, for a push only (a quoted
                 # `"$*"` is a commit message: `git commit -m "$*"`)
@@ -1301,6 +1467,12 @@ def parse_git_actions(
                         dict(inherited_alias_map), True, shell_workdir, _pieces=True, inherited_values=values,
                     )
                 )
+    if depth == 0 and not _pieces:
+        doubt = env_write_doubt(tokens, values)
+        if doubt:
+            for action in actions:
+                if action.get("subcommand") in DOUBTED_SUBCOMMANDS:
+                    action["env_doubt"] = doubt
     return actions
 
 

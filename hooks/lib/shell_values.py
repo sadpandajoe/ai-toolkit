@@ -105,7 +105,7 @@ NESTED_WRITES_DEPTH = 3
 SPACE = re.compile(r"\s")
 
 
-def token_writes(tokens: list[str], names: set[str], depth: int = 0) -> set[str]:
+def token_writes(tokens: list[str], names: set[str], depth: int = 0, nested: bool = True) -> set[str]:
     """The names in `names` these words write: an operand of a builtin that assigns, in its segment
     (`read -r N`, `printf -vN`, `unset N`, `getopts f N`), any name in a nameref declaration
     (`declare -n N=X`) or in `let`'s arguments, and a `{N}` redirection. A word with whitespace is
@@ -124,6 +124,8 @@ def token_writes(tokens: list[str], names: set[str], depth: int = 0) -> set[str]
         ):
             written.add(fd.group(1))
         if SPACE.search(token):
+            if not nested:
+                continue  # (the caller reads the texts it knows run here)
             if depth >= NESTED_WRITES_DEPTH:
                 written |= {name for name in IDENTIFIER.findall(token) if name in names}
                 continue
@@ -201,6 +203,34 @@ def certain_names(tokens: list[str]) -> set[str]:
             parens = max(0, parens - 1)
         start = end + 1
     return certain
+
+
+def top_level_flags(tokens: list[str]) -> list[bool]:
+    """For each token, whether it stands outside every subshell, group, body and branch (`(...)`,
+    `{ ...; }`, `f() { ...; }`, if/while/until/for/case): the commands the walker reads in order."""
+    flags: list[bool] = []
+    blocks = parens = 0
+    command_word = True
+    for token in tokens:
+        if token in SEPARATORS:
+            flags.append(not blocks and not parens)
+            if token == "(":
+                parens += 1
+            elif token == ")":
+                parens = max(0, parens - 1)
+            command_word = True
+            continue
+        if command_word and token in OPENING - {"{"}:
+            blocks += 1
+        elif command_word and token in CLOSING - {"}"}:
+            blocks = max(0, blocks - 1)
+        if token == "{":
+            blocks += 1
+        elif token == "}":
+            blocks = max(0, blocks - 1)
+        flags.append(not blocks and not parens)
+        command_word = False
+    return flags
 
 
 def assigned_values(tokens: list[str], text: str, inherited: dict | None = None) -> dict[str, Value]:
@@ -328,7 +358,7 @@ def unread_reference(word: str, table: dict) -> str | None:
         if value.unknown and not value.branch:
             return f"`{name}`, which the command sets to a value the guard cannot read"
     if POSITIONAL in table and POSITIONAL_REFERENCE.search(word):
-        return "a positional parameter that `set` gives"
+        return "a positional parameter the guard cannot follow, after `set` or `shift` or in an operator form"
     return None
 
 

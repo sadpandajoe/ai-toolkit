@@ -65,7 +65,8 @@ payload does not know the outer shell's directory, so `$(git branch --show-curre
 is never resolved.
 
 Known limits (a tripwire, not a shell sandbox): a word from the session environment that is a
-whole push option (`git push origin main $F`, `git push $F origin main`; glued to text it is read
+whole option word (`git push origin main $F`, `git push $F origin main`, `git merge $V x`, `git -c
+"$K" commit`; glued to push text it is read
 empty, so `git push origin main ${X}--force` blocks, and a word the command makes is read by its
 values or blocks: `F=--force; git push origin main $F`, `$(echo --force)`), the words of a push
 guessed twice that the guard cannot read (git behind an expansion and its subcommand from one:
@@ -786,6 +787,12 @@ def expanded_git_words(words: list[str], head: str = "") -> None:
         raise block(EXPANDED_GIT.format(word=head, what=what))
 
 
+ENV_DOUBT = (
+    "git {what} runs after the command sets a hook or config variable where the guard cannot follow "
+    "it to git ({how}); `HUSKY`, `SKIP`, `HOME` and the `GIT_CONFIG` variables may skip hooks or move "
+    "git's config. Set it as a prefix of the git command (`NAME=value git ...`) or as a plain "
+    "top-level assignment, or leave it out."
+)
 EXPANDED_GIT = (
     "`{word}` is an expansion the guard cannot resolve, and the words after it, read as git's, are "
     "{what}. Run git by its name, so the guard can check it."
@@ -941,7 +948,21 @@ def check_actions(found: list[dict]) -> None:
     and its effects on the branch, the index and where a push goes are kept for the later ones
     (`git_effects`)."""
     actions: list[dict] = []
+    written_aliases: dict[str, str | None] = {}  # what an earlier `git config alias.X ...` here sets
+    command_names = git_command_names()
     for action in found:
+        subcommand = action.get("subcommand") or ""
+        if subcommand == "config":
+            for key, value in config_writes(own_args(action.get("args", []))):
+                lowered = key.lower()
+                if lowered.startswith("alias.") or key == EVERY_KEY:
+                    written_aliases[lowered[6:] if lowered.startswith("alias.") else "*"] = value
+        if written_aliases and subcommand and (command_names is None or subcommand not in command_names):
+            # `git config alias.ci 'commit -n' && git ci -m x`: the alias this command writes
+            value = written_aliases.get(subcommand.lower())
+            if value is None or "*" in written_aliases:
+                raise block(ALIAS_WRITTEN.format(name=subcommand))
+            action = {**action, "aliases": {**action.get("aliases", {}), subcommand: value}}
         if action.get("subcommand") in CHECKED_SUBCOMMANDS:
             actions.append(action)
             continue
@@ -963,6 +984,10 @@ def check_actions(found: list[dict]) -> None:
             raise
 
 
+ALIAS_WRITTEN = (
+    "this command writes git configuration it then runs as `git {name}` (an alias), and the guard "
+    "cannot read what the alias does. Define the alias as a command of its own, then run it."
+)
 INDEX_UNKNOWN = (
     "an earlier git command in this command (`git {subcommand}`) changes the index in a way the guard "
     "cannot follow, so it cannot tell what this commit includes, and local workflow state files must "
@@ -970,7 +995,35 @@ INDEX_UNKNOWN = (
 )
 CONFIG_READS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l", "--get-color", "--get-colorbool"}
 CONFIG_ACTIONS = CONFIG_READS | {"--unset", "--unset-all", "--add", "--replace-all", "--rename-section", "--remove-section", "-e", "--edit"}
-CONFIG_VALUE_OPTIONS = {"-f", "--file", "--blob", "--type", "--default", "--comment", "--value"}
+CONFIG_VALUE_OPTIONS = {"-f", "--file", "--blob", "--type", "--default", "--comment", "--value", "-t"}
+# `git config -h` of git 2.39: its long options, which parse-options takes by a unique prefix too
+# (`--unset-a`, `--fil`, `--remove-s`); an ambiguous one (`--unse`) is an error that writes nothing
+CONFIG_LONG = (
+    "global", "system", "local", "worktree", "file", "blob", "get", "get-all", "get-regexp", "get-urlmatch",
+    "replace-all", "add", "unset", "unset-all", "rename-section", "remove-section", "list", "fixed-value", "edit",
+    "get-color", "get-colorbool", "type", "bool", "int", "bool-or-int", "bool-or-str", "path", "expiry-date",
+    "null", "name-only", "includes", "no-includes", "show-origin", "show-scope", "default",
+)
+CONFIG_SHORT_VALUE = {"f": "--file", "t": "--type"}  # `-tpath` and `-t path`
+CONFIG_SHORT = {"l": "-l", "e": "-e", "z": "--null"}
+AMBIGUOUS = object()
+
+
+def config_option(word: str) -> tuple[object, str | None]:
+    """A `git config` option word as git reads it: (its spelling in the tables above, or None for
+    one git does not have, or `AMBIGUOUS`; its attached value, if any)."""
+    if word.startswith("--"):
+        name, equals, value = word[2:].partition("=")
+        if name in CONFIG_LONG or f"--{name}" in CONFIG_VALUE_OPTIONS:
+            return f"--{name}", value if equals else None
+        matches = [full for full in CONFIG_LONG if full.startswith(name)]
+        if len(matches) > 1:
+            return AMBIGUOUS, None
+        return (f"--{matches[0]}" if matches else None), value if equals else None
+    letter = word[1:2]
+    if letter in CONFIG_SHORT_VALUE:
+        return CONFIG_SHORT_VALUE[letter], word[2:] or None
+    return CONFIG_SHORT.get(letter), None
 CONFIG_VERBS = {"get", "list", "set", "unset", "rename-section", "remove-section", "edit"}  # git 2.46's subcommands
 EVERY_KEY = "*"  # `git config --edit`: any key may change
 
@@ -991,12 +1044,16 @@ def config_writes(args: list[str]) -> list[tuple[str, str | None]]:
         if arg == "--":
             operands.extend(args[index:])
             break
-        if arg in CONFIG_VALUE_OPTIONS:
-            index += 1
-        elif arg in CONFIG_ACTIONS:
-            actions.append(arg)
-        elif not arg.startswith("-"):
+        if not arg.startswith("-") or arg == "-":
             operands.append(arg)
+            continue
+        option, attached = config_option(arg)
+        if option is AMBIGUOUS:
+            return []  # git refuses the command
+        if option in CONFIG_VALUE_OPTIONS:
+            index += 0 if attached is not None else 1
+        elif option in CONFIG_ACTIONS:
+            actions.append(option)
     if any(action in CONFIG_READS for action in actions):
         return []
     verb = operands.pop(0) if not actions and operands and operands[0] in CONFIG_VERBS else None
@@ -1020,7 +1077,10 @@ def check_config_writes(args: list[str], state: dict) -> None:
     section, and an editor session) and an include block, `commit.gpgSign` off (or the commit
     section) blocks, and a push-destination key or section makes a later push in the command
     unknown."""
-    for key, value in config_writes(args):
+    writes = config_writes(args)
+    # a key with an expansion is read in each form it may come out as (`core.hooks${X}Path`)
+    writes += [(form, value) for key, value in writes if EXPANSION_WORD.search(key) for form in shell_lex.residues(key)]
+    for key, value in writes:
         lowered = key.lower()
         section = lowered[:-2] if lowered.endswith(".*") else None
         if lowered == "core.hookspath" or section == "core" or key == EVERY_KEY:
@@ -1049,6 +1109,8 @@ def check_action(action: dict, state: dict, names: frozenset | None) -> None:
     """One action's rules, given what the earlier actions staged, switched or configured (`state`),
     then its own effects for the later ones."""
     subcommand = action.get("subcommand")
+    if action.get("env_doubt"):
+        raise block(ENV_DOUBT.format(what=subcommand, how=action["env_doubt"]))
     if action.get("speculative"):
         check_speculative(action)
         return

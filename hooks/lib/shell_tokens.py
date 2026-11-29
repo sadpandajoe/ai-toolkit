@@ -179,7 +179,11 @@ BACKTICK = re.compile(r"`([^`]*)`")
 WRAPPER_VALUE_FLAGS = {
     "env": {"-u", "--unset", "-P", "-a", "--argv0"},
     "timeout": {"-s", "--signal", "-k", "--kill-after"},
-    "xargs": {"-I", "-i", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "-J", "-R", "-S"},
+    # (GNU's `-i`, `-e` and `-l` take a value only glued on: `-i{}`)
+    "xargs": {
+        "-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "-J", "-R", "-S", "--arg-file", "--delimiter", "--max-args",
+        "--max-procs", "--max-chars", "--process-slot-var",
+    },
     "nice": {"-n", "--adjustment"},
     "ionice": {"-c", "-n", "-p"},
     "stdbuf": {"-i", "-o", "-e"},
@@ -191,6 +195,7 @@ WRAPPER_VALUE_FLAGS = {
 }
 WRAPPERS = SIMPLE_WRAPPERS | set(WRAPPER_VALUE_FLAGS)
 RESCAN_WORDS = SHELLS | {"env", "eval"}
+REREAD_HEADS = RESCAN_WORDS | WRAPPERS | PWSH | {"trap", "source", ".", "builtin", "fish"}  # (`X=eval; $X '...'`)
 # The default traversal rescans from a later gh or git word too: `setsid gh pr
 # merge 12` (or `uv run`, `flock`, `chronic`, `watch`, `find -exec`, `builtin`)
 # is a wrapper this module does not know, and the checks that read `commands()`
@@ -1067,10 +1072,18 @@ def commands(
         )
         head_value = values.get(plain_variable(rest[0]) or "") if not include_assignments else None
         if head_value is not None:
-            # `c='gh pr'; $c merge 12`: each value the command gives the word, split, is the command too
+            # `c='gh pr'; $c merge 12`: each value the command gives the word, split, is the command too;
+            # one that runs text or words is walked as text (`X=eval; $X 'gh pr merge 12'`)
             for candidate in sorted(head_value.candidates)[:VALUE_HEADS_LIMIT]:
+                words = candidate.split() + rest[1:]
+                if words and head_name(words[0]) in REREAD_HEADS and depth < DEPTH_LIMIT:
+                    yield from commands(
+                        joined_words(words), target, depth + 1, assignments, _walk=walk, _values=values,
+                        _untrusted=_untrusted, _fed=fed_any,
+                    )
+                    continue
                 yield Command(
-                    candidate.split() + rest[1:], assignments, target, untrusted=_untrusted, cut=cut,
+                    words, assignments, target, untrusted=_untrusted, cut=cut,
                     source=tokens.cleaned if _untrusted else "", wrapped=effects.wrapped,
                 )
             if len(head_value.candidates) > VALUE_HEADS_LIMIT:

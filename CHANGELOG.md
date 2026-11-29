@@ -96,6 +96,19 @@
     echo '|'`, `G=gh; $G -R $(echo o/r) pr merge 12; echo '|'`), and what a
     substitution in command position prints and a shell fed a stdin script
     are read (`$(printf 'gh pr ready 12'); echo '|'`);
+  - spellings one past what the eighth review's fixes read: a `git config`
+    option by a unique prefix or `-t` (`--unset-a`, `--fil`); pwsh's
+    `-Command` behind a switch (`-Interactive -Command`); any `xargs` replace
+    string, `parallel` and `fd -x` (`xargs -I % git push % origin main`);
+    `shift` and positional operator forms (`${1:-x}`, `${!#}`); a variable
+    set only to git behind `setsid` (`G=git; P=push; setsid $G $P --force
+    origin main`); `export HUSKY; HUSKY=0`, a hook or config variable set in a
+    body, `eval` text, by `read`, `printf -v`, `for` or an append, or with a
+    value or name the guard cannot read (`HUSKY=$(echo 0)`, `export $A=0`);
+    an expansion in a config key (`core.hooks${X}Path`); `X=eval; $X '...'`;
+    an alias the command writes and runs (`git config alias.ci 'commit -n' &&
+    git ci`); fish's and pwsh's own syntax with a push or commit (`fish -c
+    'git push --force origin (echo main)'`);
   - brace words, expanded in bash's order (`git {push,origin} --force main`);
   - an expansion that may be git (`$GIT`, `$(which git)`), read by git's own
     rules, each `$(...)` one of its words (`$GIT commit -m $(cat msg) -n`,
