@@ -1285,7 +1285,8 @@ def parse_git_actions(
             if not shell_tokens.WORD_GIT.search(piece) and "$" not in piece and "`" not in piece:
                 continue
             try:
-                piece_tokens = shell_tokens.tokenize(piece)
+                # (the current branch's and the top level's substitutions read as the command's are)
+                piece_tokens = shell_tokens.join_toplevel(shell_tokens.tokenize(piece))
             except ValueError:
                 continue
             pieces = [piece_tokens]

@@ -3884,6 +3884,24 @@ class GitGuardHookTests(unittest.TestCase):
                     code = 2
                 self.assertEqual(expected, code)
 
+    def test_a_piece_read_again_keeps_the_current_branch_substitution(self) -> None:
+        # a quoted operator makes the guard read each piece again: the current branch's
+        # substitution is still the current branch there
+        for command, repo, expected in (
+            ("git push -u origin $(git symbolic-ref --short HEAD); echo '|'", self.feature, 0),
+            ("echo '|'; git push origin HEAD:$(git rev-parse --abbrev-ref HEAD)", self.feature, 0),
+            ("git push --force origin $(git branch --show-current); echo '|'", self.feature, 0),
+            ("git push --force origin $(git branch --show-current); echo '|'", self.clean, 2),
+            ("git push origin :$(git branch --show-current); echo '|'", self.clean, 2),
+        ):
+            with self.subTest(command=command, repo=repo.name):
+                try:
+                    git_guard.evaluate(command, str(repo), {})
+                    code = 0
+                except git_guard.Blocked:
+                    code = 2
+                self.assertEqual(expected, code)
+
     def test_the_guards_queries_never_take_the_commands_inline_config(self) -> None:
         argv, _workdir = guard_base.git_base({"workdir": "/x", "configs": ["core.fsmonitor=touch m", "alias.x=y"]})
         self.assertNotIn("-c", argv)
