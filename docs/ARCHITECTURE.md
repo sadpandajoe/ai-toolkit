@@ -157,7 +157,9 @@ checks nothing is visible in the record. Its known limits:
   what the command's variables hold, and one with an expansion is read as
   well as one that names git (`G=git; $G push $(echo --force) origin main;
   echo '|'`). In the text, a command word that holds an expansion is read as
-  gh, as the words are (`G=gh; $G -R $(echo o/r) pr merge 12; echo '|'`). The
+  gh, as the words are (`G=gh; $G -R $(echo o/r) pr merge 12; echo '|'`). What
+  a substitution in command position prints and a shell fed a stdin script
+  are read in the merged words too (`$(printf 'gh pr ready 12'); echo '|'`). The
   text is read
   in each piece cut where the shell really separates commands, without
   the quoted words that hold whitespace and without the words of an

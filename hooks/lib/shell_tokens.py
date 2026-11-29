@@ -843,6 +843,62 @@ def commands(
     _untrusted = model.untrusted  # a nested payload walks under the same doubt
     fed_any = _fed or stdin_fed(tokens, False) or any(token in PIPES for token in tokens)
     again = -1  # `command_spans` yields a command twice when a backtick may fold its words
+
+    def printed(first: int, segment: list[str], rest: list[str], workdir: str | None) -> Iterator[Command]:
+        """The commands a substitution standing where the command word of `rest` does prints."""
+        for body, tail in printed_heads(tokens, first, segment, rest):
+            # the shell runs what a substitution in command position prints, with the words after
+            # it. A lookup (`$(command -v gh)`) prints the name the argv reading already reads; an
+            # `echo` of literal words prints them, walked as a command; any other text is read as
+            # text that did not parse. Each text is charged to the work budget like a nested walk
+            if not walk.charge(len(body or "") + sum(len(word) + 1 for word in tail) + 1):
+                yield Command([], {}, None, True, " ".join(segment)[:2000], True)
+                return
+            if body is not None and LOOKUP_BODY.fullmatch(body):
+                continue
+            certain = printed_words(body) if body is not None else None
+            text = " ".join(([body] if body is not None else []) + tail)
+            if body is not None and ESCAPING_PRINT.match(body):
+                text += "\n" + " ".join([decoded_escapes(body)] + tail)  # `$(printf '\\x67h pr merge 12')`
+            if certain is not None and depth < DEPTH_LIMIT:
+                yield from commands(
+                    # redirections change nothing of the command the text makes: they are left out
+                    " ".join([certain] + [shlex.quote(word) for word in drop_redirections(tail)]), workdir, depth + 1,
+                    _walk=walk, _values=values, _untrusted=_untrusted, _fed=fed_any,
+                )
+            else:
+                yield Command([], {}, unresolved_dir(text, workdir), True, text)
+
+    def unseen_at(first: int, segment: list[str], rest: list[str], workdir: str | None) -> Command | None:
+        """A command for a shell reading a stdin script the guard does not see, or None."""
+        # a stdin anywhere in the command may reach a shell in a group, a subshell, a body or a
+        # payload (`{ bash; } <<< ...`, `... | (cd x && bash)`, `bash -c 'exec sh' <<EOF`)
+        own = stdin_fed(segment, first > 0 and tokens[first - 1] in PIPES)
+        fed = fed_any or own
+        plain_rest = drop_redirections(rest)
+        unseen = unseen_script(plain_rest, fed, own)
+        if not unseen and fed and plain_rest and head_name(plain_rest[0]) in EXEC_WRAPPERS:
+            # behind a wrapper that runs its words (`docker exec -i app bash`), a shell still
+            # reads this stdin; a shell's name as `grep`'s argument is no shell
+            later = [i for i, word in enumerate(plain_rest[1:], 1) if head_name(word) in SHELLS]
+            unseen = next((kind for i in later[:8] if (kind := unseen_script(plain_rest[i:], True))), "")
+        return Command([], {}, workdir, text=" ".join(segment), unseen=unseen) if unseen else None
+
+    if _untrusted and not include_assignments:
+        # a quoted operator cuts the words below at every parenthesis; the substitutions a
+        # command word holds (`$(printf 'gh pr ready 12'); echo '|'`) and the shells fed a stdin
+        # (`$(which bash) -s <<EOF`) are read in the merged reading as well, which only adds
+        for first, segment, _cut in command_spans(tokens, merge=True):
+            if not any(SUBSTITUTION_WORD in word or "$(" in word or "`" in word for word in segment) and not (
+                fed_any or stdin_fed(segment, first > 0 and tokens[first - 1] in PIPES)
+            ):
+                continue  # no command word to print and no stdin: nothing to read here
+            rest, _effects = strip_prefixes(segment, scan=False)
+            yield from printed(first, segment, rest, model.at(first))
+            if rest:
+                found = unseen_at(first, segment, rest, model.at(first))
+                if found is not None:
+                    yield found
     for first, segment, cut in command_spans(tokens, merge=not _untrusted):
         workdir = model.at(first)
         braces = getattr(tokens, "braces", True)  # every brace quoted: bash expands none
@@ -881,42 +937,12 @@ def commands(
             # operation. No directory is known and the text is not trusted.
             yield Command([], {}, None, True, " ".join(segment), True)
             continue
-        for body, tail in () if include_assignments or _untrusted else printed_heads(tokens, first, segment, rest):
-            # the shell runs what a substitution in command position prints, with the words after
-            # it. A lookup (`$(command -v gh)`) prints the name the argv reading already reads; an
-            # `echo` of literal words prints them, walked as a command; any other text is read as
-            # text that did not parse. Each text is charged to the work budget like a nested walk
-            if not walk.charge(len(body or "") + sum(len(word) + 1 for word in tail) + 1):
-                yield Command([], {}, None, True, " ".join(segment)[:2000], True)
-                break
-            if body is not None and LOOKUP_BODY.fullmatch(body):
-                continue
-            certain = printed_words(body) if body is not None else None
-            text = " ".join(([body] if body is not None else []) + tail)
-            if body is not None and ESCAPING_PRINT.match(body):
-                text += "\n" + " ".join([decoded_escapes(body)] + tail)  # `$(printf '\\x67h pr merge 12')`
-            if certain is not None and depth < DEPTH_LIMIT:
-                yield from commands(
-                    # redirections change nothing of the command the text makes: they are left out
-                    " ".join([certain] + [shlex.quote(word) for word in drop_redirections(tail)]), workdir, depth + 1,
-                    _walk=walk, _values=values, _untrusted=_untrusted, _fed=fed_any,
-                )
-            else:
-                yield Command([], {}, unresolved_dir(text, workdir), True, text)
+        if not include_assignments and not _untrusted:
+            yield from printed(first, segment, rest, workdir)
         if not include_assignments and rest:
-            # a stdin anywhere in the command may reach a shell in a group, a subshell, a body or a
-            # payload (`{ bash; } <<< ...`, `... | (cd x && bash)`, `bash -c 'exec sh' <<EOF`)
-            own = stdin_fed(segment, first > 0 and tokens[first - 1] in PIPES)
-            fed = fed_any or own
-            plain_rest = drop_redirections(rest)
-            unseen = unseen_script(plain_rest, fed, own)
-            if not unseen and fed and plain_rest and head_name(plain_rest[0]) in EXEC_WRAPPERS:
-                # behind a wrapper that runs its words (`docker exec -i app bash`), a shell still
-                # reads this stdin; a shell's name as `grep`'s argument is no shell
-                later = [i for i, word in enumerate(plain_rest[1:], 1) if head_name(word) in SHELLS]
-                unseen = next((kind for i in later[:8] if (kind := unseen_script(plain_rest[i:], True))), "")
-            if unseen:
-                yield Command([], {}, workdir, text=" ".join(segment), unseen=unseen)
+            found = unseen_at(first, segment, rest, workdir)
+            if found is not None:
+                yield found
         assignments = {**inherited, **effects.assignments}
         target = workdir
         for value in effects.chdir:

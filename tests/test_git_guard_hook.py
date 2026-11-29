@@ -3862,6 +3862,28 @@ class GitGuardHookTests(unittest.TestCase):
                     code = 2
                 self.assertEqual(expected, code)
 
+    def test_a_quoted_operator_hides_no_printed_command_or_stdin_shell(self) -> None:
+        # with a quoted operator about, what a substitution in command position prints and a shell
+        # fed a here-document are read in the merged reading too
+        clean = str(self.clean)
+        for command, expected in (
+            ("$(printf 'gh pr ready 12'); echo '|'", 2),
+            ("echo '|'; $(printf 'gh pr ready 12')", 2),
+            ("$(echo -e '\\x67h pr merge 12'); echo '|'", 2),
+            ("$(printf '\\147h pr merge 12'); echo ';'", 2),
+            ("echo '|'; $(which bash) -s <<'EOF'\ngh pr merge 12\nEOF", 2),
+            ("$(echo hi); echo '|'", 0),
+            ("$(command -v gh) pr view 12; echo '|'", 0),
+            ("echo '|'; $(which bash) -c 'echo hi'", 0),
+        ):
+            with self.subTest(command=command):
+                try:
+                    git_guard.evaluate(command, clean, {})
+                    code = 0
+                except git_guard.Blocked:
+                    code = 2
+                self.assertEqual(expected, code)
+
     def test_the_guards_queries_never_take_the_commands_inline_config(self) -> None:
         argv, _workdir = guard_base.git_base({"workdir": "/x", "configs": ["core.fsmonitor=touch m", "alias.x=y"]})
         self.assertNotIn("-c", argv)

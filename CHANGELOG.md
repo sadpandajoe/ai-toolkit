@@ -91,7 +91,9 @@
     what the command's variables hold, one with an expansion is read as git's,
     a `$(...)` is one word, and a command word that holds an expansion is
     read as gh in the text (`git -c x=$(echo y) push --force origin main;
-    echo '|'`, `G=gh; $G -R $(echo o/r) pr merge 12; echo '|'`);
+    echo '|'`, `G=gh; $G -R $(echo o/r) pr merge 12; echo '|'`), and what a
+    substitution in command position prints and a shell fed a stdin script
+    are read (`$(printf 'gh pr ready 12'); echo '|'`);
   - brace words, expanded in bash's order (`git {push,origin} --force main`);
   - an expansion that may be git (`$GIT`, `$(which git)`), read by git's own
     rules, each `$(...)` one of its words (`$GIT commit -m $(cat msg) -n`,
