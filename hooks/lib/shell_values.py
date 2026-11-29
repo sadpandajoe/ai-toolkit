@@ -9,7 +9,8 @@ A name the command touches gets a `Value`: every literal value assigned to it an
 command (a union, so last-write order, subshells, conditionals and prefix assignments cannot hide
 one: `P=push; P=status true; git $P` may be `push`), and `unknown` when it may also hold something
 else: a value that is not literal, an append, an array, a write the table does not read (an
-operand of a builtin that assigns, `token_writes`: `read P`, `printf -vP`, `unset P`, `declare -n`;
+operand of a builtin that assigns, `token_writes`, a variable's value too: `read P`, `printf -v $V`,
+`unset P`, `declare -n`, `R=read; $R P`;
 `${P:=x}`, arithmetic that assigns, a `{P}` redirection), an assignment inside nested text, a
 `source`, `.` or `eval` in command position, or any mention of `IFS`. `for NAME in words` gives the
 words. A name that is only a word of another command (`git tag "$tag"`) writes nothing.
@@ -100,20 +101,38 @@ WRITING_HEADS = {
 NAMEREF_HEADS = {"declare", "typeset", "local"}
 ARITHMETIC = re.compile(r"\(\((.*?)\)\)", re.S)
 ARITHMETIC_WRITE = re.compile(r"(?<![=!<>])=(?!=)|\+\+|--|[-+*/%&|^]=|<<=|>>=")
+READ_VALUE_OPTIONS = {"-d", "-p", "-t", "-u", "-n", "-N", "-i"}  # `read`'s options that take a value
 FD_NAME = re.compile(rf"^\{{({NAME})\}}")  # `{N}>file`: bash puts the descriptor in N
 NESTED_WRITES_DEPTH = 3
 SPACE = re.compile(r"\s")
 
 
-def token_writes(tokens: list[str], names: set[str], depth: int = 0, nested: bool = True) -> set[str]:
+def token_writes(
+    tokens: list[str], names: set[str], depth: int = 0, nested: bool = True, held: dict | None = None
+) -> set[str]:
     """The names in `names` these words write: an operand of a builtin that assigns, in its segment
     (`read -r N`, `printf -vN`, `unset N`, `getopts f N`), any name in a nameref declaration
-    (`declare -n N=X`) or in `let`'s arguments, and a `{N}` redirection. A word with whitespace is
-    read as text the same way (`trap 'read N' DEBUG`); one that does not tokenize writes every name
-    it mentions. A name that is only a word of another command (`git tag "$tag"`) writes nothing."""
+    (`declare -n N=X`) and the names it refers to, a name in `let`'s arguments, and a `{N}`
+    redirection. `held` (name: (literal values, unknown)) is what the command's variables may hold:
+    a builtin one holds is a writer (`R=read; $R N`, `R="read N"; $R`), and an operand one holds in
+    a name's place writes the names it may hold, every name when the guard cannot read it (`printf
+    -v $V`, `read "$V"`). A word with whitespace is read as text the same way (`trap 'read N'
+    DEBUG`); one that does not tokenize writes every name it mentions. A name that is only a word of
+    another command (`git tag "$tag"`) writes nothing, nor does a session variable as the command
+    word (`$GIT tag "$tag"`)."""
+    held = held or {}
     written: set[str] = set()
     writer: str | None = None
     nameref = False
+
+    def holds(word: str) -> set[str] | None:
+        """The names an operand may stand for: itself, what a variable holds, or None for any."""
+        name = plain_variable(word)
+        if name is None:
+            return {word.split("[", 1)[0]} if "$" not in word and "`" not in word else None
+        values, unknown = held.get(name, (set(), True))
+        return None if unknown else set(values)
+
     for index, token in enumerate(tokens):
         if token in SEPARATORS:
             writer, nameref = None, False
@@ -130,18 +149,50 @@ def token_writes(tokens: list[str], names: set[str], depth: int = 0, nested: boo
                 written |= {name for name in IDENTIFIER.findall(token) if name in names}
                 continue
             try:
-                written |= token_writes(tokenize(token), names, depth + 1)
+                written |= token_writes(tokenize(token), names, depth + 1, held=held)
             except ValueError:
                 written |= {name for name in IDENTIFIER.findall(token) if name in names}
             continue
         if writer is None:
             if token in WRITING_HEADS:
                 writer = token
+            elif plain_variable(token) in held and not ASSIGNMENT.match(token):
+                values, unknown = held[plain_variable(token)]
+                if unknown:
+                    writer = "?"  # a command word the command sets to what the guard cannot read
+                for value in values:
+                    words = value.split()
+                    if words and words[0] in WRITING_HEADS:
+                        writer = words[0]  # `R=read; $R N`
+                        written |= token_writes(words, names, depth + 1, held=held)  # `R="read N"; $R`
             continue
         if writer in NAMEREF_HEADS and token[:1] == "-" and token[1:2] != "-" and "n" in token[1:]:
             nameref = True
-        if writer == "let" or nameref:
+        if nameref and token[:1] != "-":
+            # `declare -n R=F`, `declare -n R; R=F`, `local -n R=$1`: R and what it refers to
             written |= {name for name in IDENTIFIER.findall(token) if name in names}
+            match = ASSIGNMENT.match(token)
+            reference = match.group(1) if match else token
+            targets = holds(match.group(3)) if match else None
+            if not match and NAME_WORD.fullmatch(token):
+                values, unknown = held.get(token, (set(), True))
+                targets = None if unknown and not values else set(values)
+            written |= set(names) if targets is None else targets & names
+            if reference in names:
+                written.add(reference)
+            continue
+        if nameref:
+            continue  # an option of the declaration
+        if writer == "let":
+            written |= {name for name in IDENTIFIER.findall(token) if name in names}
+            continue
+        previous = tokens[index - 1] if index else ""
+        if "$" in token or "`" in token:
+            # an operand an expansion makes, where a name stands
+            name_slot = (writer != "printf" or previous == "-v") and not (writer == "read" and previous in READ_VALUE_OPTIONS)
+            if name_slot and not token.startswith("-"):
+                may = holds(token)
+                written |= set(names) if may is None else may & names
             continue
         word = token.split("[", 1)[0]  # `unset 'a[0]'`, `read -a N`
         if word in names:
@@ -271,7 +322,7 @@ def assigned_values(tokens: list[str], text: str, inherited: dict | None = None)
 
     used = set(VARIABLE_USE.findall(text)) | set(candidates)
     text_assignments: dict[str, int] = {}
-    written: set[str] = token_writes(tokens, used)
+    written: set[str] = token_writes(tokens, used, held={name: (values, name in unknown) for name, values in candidates.items()})
     for match in ARITHMETIC.finditer(text):
         if ARITHMETIC_WRITE.search(match.group(1)):
             written |= {name for name in IDENTIFIER.findall(match.group(1)) if name in used}  # `((N=1))`

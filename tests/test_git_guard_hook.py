@@ -4080,6 +4080,37 @@ class GitGuardHookTests(unittest.TestCase):
             )
         )
 
+    def test_the_tenth_reviews_regressions_hold(self) -> None:
+        # a write through a variable is a write; `git config` clusters, ambiguous prefixes and a
+        # newer git's subcommands are read; an unreadable value on a command that runs no git is no
+        # doubt, nor is one in another command's arguments
+        self.verdicts(
+            (
+                ("F=x; N=F; printf -v $N %s --force; git push origin main $F", 2),
+                ("F=x; N=F; read -r \"$N\" <<< --force; git push origin main $F", 2),
+                ("F=x; R=read; $R F <<< --force; git push origin main $F", 2),
+                ('F=x; R="read F"; $R <<< --force; git push origin main $F', 2),
+                ("F=x; declare -n R; R=F; R=--force; git push origin main $F", 2),
+                ("F=x; f() { local -n R=$1; R=--force; }; f F; git push origin main $F", 2),
+                ('tag=v1.2.3; $GIT tag "$tag"; git push origin "$tag"', 0),
+                ('tag=v1; printf -v out "%s" "$tag"; git push origin $tag', 0),
+                ("git config -zf .git/config core.hooksPath /dev/null", 2),
+                ("git config -zt path core.hooksPath /dev/null", 2),
+                ("git config set --g core.hooksPath /dev/null", 2),
+                ("git config unset --a core.hooksPath", 2),
+                ("git config --comm note core.hooksPath /dev/null", 2),
+                ("git config get --all core.hooksPath", 0),
+                ("git config --unse core.hooksPath", 0),
+                ("docker run -e HOME=/root -e SKIP=$S img && git commit -m x", 0),
+                ("make HOME=$PWD/x test && git commit -m x", 0),
+                ("HOME=$PWD/.home npm ci && git commit -m x", 0),
+                ("SKIP=$CHECKS pre-commit run --all-files; git commit -m x", 0),
+                ("git commit -m x && HOME=$(mktemp -d) npm test", 0),
+                ("HUSKY=$(echo 0) setsid git commit -m x", 2),
+                ("HUSKY=$(echo 0) git commit -m x", 2),
+            )
+        )
+
     def test_a_piece_read_again_keeps_the_current_branch_substitution(self) -> None:
         # a quoted operator makes the guard read each piece again: the current branch's
         # substitution is still the current branch there

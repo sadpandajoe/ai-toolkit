@@ -788,10 +788,11 @@ def expanded_git_words(words: list[str], head: str = "") -> None:
 
 
 ENV_DOUBT = (
-    "git {what} runs after the command sets a hook or config variable where the guard cannot follow "
+    "git {what} runs in a command that sets a hook or config variable where the guard cannot follow "
     "it to git ({how}); `HUSKY`, `SKIP`, `HOME` and the `GIT_CONFIG` variables may skip hooks or move "
-    "git's config. Set it as a prefix of the git command (`NAME=value git ...`) or as a plain "
-    "top-level assignment, or leave it out."
+    "git's config, wherever in the command they are set. Give it a literal value, as a prefix of the "
+    "git command (`NAME=value git ...`) or a plain top-level assignment, so the guard can read it, or "
+    "leave it out."
 )
 EXPANDED_GIT = (
     "`{word}` is an expansion the guard cannot resolve, and the words after it, read as git's, are "
@@ -995,35 +996,45 @@ INDEX_UNKNOWN = (
 )
 CONFIG_READS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l", "--get-color", "--get-colorbool"}
 CONFIG_ACTIONS = CONFIG_READS | {"--unset", "--unset-all", "--add", "--replace-all", "--rename-section", "--remove-section", "-e", "--edit"}
-CONFIG_VALUE_OPTIONS = {"-f", "--file", "--blob", "--type", "--default", "--comment", "--value", "-t"}
+CONFIG_VALUE_OPTIONS = {"-f", "--file", "--blob", "--type", "--default", "--comment", "--value", "--url", "-t"}
 # `git config -h` of git 2.39: its long options, which parse-options takes by a unique prefix too
-# (`--unset-a`, `--fil`, `--remove-s`); an ambiguous one (`--unse`) is an error that writes nothing
+# (`--unset-a`, `--fil`, `--remove-s`); an ambiguous one (`--unse`) is skipped: git 2.39 refuses it,
+# and a newer git's subcommand may take it (`git config set --g` is `--global` there)
 CONFIG_LONG = (
     "global", "system", "local", "worktree", "file", "blob", "get", "get-all", "get-regexp", "get-urlmatch",
     "replace-all", "add", "unset", "unset-all", "rename-section", "remove-section", "list", "fixed-value", "edit",
     "get-color", "get-colorbool", "type", "bool", "int", "bool-or-int", "bool-or-str", "path", "expiry-date",
     "null", "name-only", "includes", "no-includes", "show-origin", "show-scope", "default",
+    # and a newer git's (2.45, 2.46): its subcommands read their options by tables of their own
+    "comment", "value", "all", "regexp", "url", "show-names",
 )
 CONFIG_SHORT_VALUE = {"f": "--file", "t": "--type"}  # `-tpath` and `-t path`
 CONFIG_SHORT = {"l": "-l", "e": "-e", "z": "--null"}
 AMBIGUOUS = object()
 
 
-def config_option(word: str) -> tuple[object, str | None]:
-    """A `git config` option word as git reads it: (its spelling in the tables above, or None for
-    one git does not have, or `AMBIGUOUS`; its attached value, if any)."""
+def config_options(word: str) -> list[tuple[object, str | None, bool]]:
+    """The `git config` options a word holds, as git reads them: (the spelling in the tables
+    above, None for one git does not have, or `AMBIGUOUS`; its attached value, if any; whether
+    the word names it in full). A short cluster holds one per letter (`-zf FILE`, `-ztpath`)."""
     if word.startswith("--"):
         name, equals, value = word[2:].partition("=")
-        if name in CONFIG_LONG or f"--{name}" in CONFIG_VALUE_OPTIONS:
-            return f"--{name}", value if equals else None
+        attached = value if equals else None
+        if name in CONFIG_LONG:
+            return [(f"--{name}", attached, True)]
         matches = [full for full in CONFIG_LONG if full.startswith(name)]
         if len(matches) > 1:
-            return AMBIGUOUS, None
-        return (f"--{matches[0]}" if matches else None), value if equals else None
-    letter = word[1:2]
-    if letter in CONFIG_SHORT_VALUE:
-        return CONFIG_SHORT_VALUE[letter], word[2:] or None
-    return CONFIG_SHORT.get(letter), None
+            return [(AMBIGUOUS, attached, False)]
+        return [((f"--{matches[0]}" if matches else None), attached, False)]
+    found: list[tuple[object, str | None, bool]] = []
+    for position, letter in enumerate(word[1:], 1):
+        if letter in CONFIG_SHORT_VALUE:
+            found.append((CONFIG_SHORT_VALUE[letter], word[position + 1 :] or None, True))
+            break
+        found.append((CONFIG_SHORT.get(letter), None, True))
+    return found
+
+
 CONFIG_VERBS = {"get", "list", "set", "unset", "rename-section", "remove-section", "edit"}  # git 2.46's subcommands
 EVERY_KEY = "*"  # `git config --edit`: any key may change
 
@@ -1035,7 +1046,8 @@ def config_writes(args: list[str]) -> list[tuple[str, str | None]]:
     (`git config core.hooksPath get` stores `get`), and one operand alone is a read. A section that
     is removed or renamed is `SECTION.*` for each name (every key in it changes), and an editor
     session is `*`."""
-    actions: list[str] = []
+    exact: list[str] = []
+    abbreviated: list[str] = []
     operands: list[str] = []
     index = 0
     while index < len(args):
@@ -1047,16 +1059,19 @@ def config_writes(args: list[str]) -> list[tuple[str, str | None]]:
         if not arg.startswith("-") or arg == "-":
             operands.append(arg)
             continue
-        option, attached = config_option(arg)
-        if option is AMBIGUOUS:
-            return []  # git refuses the command
-        if option in CONFIG_VALUE_OPTIONS:
-            index += 0 if attached is not None else 1
-        elif option in CONFIG_ACTIONS:
-            actions.append(option)
+        for option, attached, whole in config_options(arg):
+            if option in CONFIG_VALUE_OPTIONS:
+                index += 0 if attached is not None else 1
+            elif option in CONFIG_ACTIONS:
+                (exact if whole else abbreviated).append(str(option))
+    # under a newer git's subcommand (`git config unset --a KEY`), an abbreviated option is that
+    # subcommand's, read by its own table: only one spelled in full is an action of 2.39's
+    verb = operands[0] if not exact and operands and operands[0] in CONFIG_VERBS else None
+    actions = exact if verb else exact + abbreviated
+    if verb:
+        operands.pop(0)
     if any(action in CONFIG_READS for action in actions):
         return []
-    verb = operands.pop(0) if not actions and operands and operands[0] in CONFIG_VERBS else None
     if verb in {"get", "list"}:
         return []
     if verb == "edit" or "-e" in actions or "--edit" in actions:

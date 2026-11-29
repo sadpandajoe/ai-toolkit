@@ -82,7 +82,8 @@ def env_write_doubt(tokens: list[str], values: dict) -> str | None:
             head = token
         modeled = head in MODELED_WRITERS and top[index]
         scanned.append(";" if modeled and token not in SEPARATORS else token)
-    written = shell_values.token_writes(scanned, names, nested=False)
+    held = {name: (set(value.candidates), value.unknown) for name, value in values.items()}
+    written = shell_values.token_writes(scanned, names, nested=False, held=held)
     if written:
         return f"`{sorted(written)[0]}` written by a builtin such as `read` or `printf -v`, or below the top level"
     head = None
@@ -94,9 +95,13 @@ def env_write_doubt(tokens: list[str], values: dict) -> str | None:
         if match and match.group(1) in names:
             if match.group(2):
                 return f"an append to `{match.group(1)}`"
-            if "$" in match.group(3) or "`" in match.group(3):
-                # `HUSKY=$(echo 0) git commit`: the lexer cuts the prefix from its command at the `(`
-                return f"`{match.group(1)}` set to a value the guard cannot read"
+            if shell_values.command_position(tokens, index) and ("$" in match.group(3) or "`" in match.group(3)):
+                # `HUSKY=$(echo 0) git commit`: the lexer cuts the prefix from its command at the `(`;
+                # a prefix of a command that runs no git it can see (`HOME=$PWD/x npm ci`) is no doubt
+                words = shell_tokens.command_words(tokens, index, merge=True)[0]
+                command = list(itertools.dropwhile(lambda word: bool(shell_values.ASSIGNMENT.match(word)), words))
+                if any(is_git_executable(word) or "$" in word or "`" in word for word in command):
+                    return f"`{match.group(1)}` set to a value the guard cannot read on a command that may run git"
             if shell_values.command_position(tokens, index):
                 after = index + 1
                 while after < count and tokens[after] not in SEPARATORS and shell_values.ASSIGNMENT.match(tokens[after]):

@@ -336,8 +336,9 @@ checks nothing is visible in the record. Its known limits:
   include (`include.path`, `includeIf.*.path`), `commit.gpgSign` turned off (or
   the `commit` section removed), and `core.hooksPath` inline on any git command
   block, read in git 2.39's grammar (a long option by a unique prefix,
-  `--unset-a`, `--fil`, and `-t`; an ambiguous one is git's error) and a
-  newer git's subcommands (`git config set`), a key with an expansion in each
+  `--unset-a`, `--fil`, `-t` and short clusters, `-zf FILE`; an ambiguous one
+  is skipped) and a newer git's subcommands (`git config set`, whose
+  abbreviated options are its own: `set --g`, `unset --a`), a key with an expansion in each
   form it may come out as (`core.hooks${X}Path`, inline `-c` keys too): a
   verb counts only first (`git config core.hooksPath get` stores
   `get`), and one operand alone is a read; so do `pull
@@ -382,10 +383,11 @@ checks nothing is visible in the record. Its known limits:
   name the session always exports (`HOME` and the other variables above)
   holds for every later command (`HOME=/x; git commit`); `HUSKY=0; git commit`
   does not reach git. A hook-skip value the guard cannot read
-  (`HUSKY=$(echo 0)`) counts as a skip, and a commit or push after the command
-  sets one of these variables where the guard cannot follow it to git blocks:
-  by a builtin (`read`, `printf -v`), `for`, an append, in a function body,
-  group or branch, in `eval` or `trap` text, as a name an expansion builds
+  (`HUSKY=$(echo 0)`) counts as a skip, and a commit or push in a command that
+  sets one of these variables where the guard cannot follow it to git blocks,
+  wherever in the command it is set: by a builtin (`read`, `printf -v`), `for`,
+  an append, a value it cannot read on a command that may run git, in a
+  function body, group or branch, in `eval` or `trap` text, as a name an expansion builds
   (`export $A=0`, `env HUSKY${X}=0`), or behind `env` as a variable the
   command sets to an assignment (`E=HUSKY=0; env $E git commit`). An alias the
   command writes with `git config` and then runs is expanded (`git config
