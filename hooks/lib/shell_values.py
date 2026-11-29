@@ -11,6 +11,9 @@ one: `P=push; P=status true; git $P` may be `push`), and `unknown` when it may a
 else: a value that is not literal, an append, an array, a write the table does not read (`read P`,
 `printf -v P`, `unset P`, `${P:=x}`, `declare -n`), an assignment inside nested text, a `source`,
 `.` or `eval` in command position, or any mention of `IFS`. `for NAME in words` gives the words.
+A name no top-level statement assigns before its use (`(G=ls); $G`, `G=ls true; $G`) is `bare`:
+the environment's value may stand there too, and the command word and git's subcommand are read
+as they are for a name the command never touches.
 """
 
 from __future__ import annotations
@@ -46,6 +49,7 @@ class Value:
     candidates: frozenset
     unknown: bool
     branch: bool = False  # unknown only as the current branch: each write is `BRANCH_WRITE`
+    bare: bool = False  # may still hold the environment's value where it is used (`certain_names`)
 
 
 def plain_variable(word: str) -> str | None:
@@ -96,6 +100,60 @@ def sets_positional(tokens: list[str]) -> bool:
             return True
         continue
     return False
+
+
+OPENING = {"if", "while", "until", "for", "case", "select", "{"}
+CLOSING = {"fi", "done", "esac", "}"}
+STATEMENT_AFTER = {";", "&&", "||"}  # what may follow a statement that runs in this shell
+
+
+def certain_names(tokens: list[str]) -> set[str]:
+    """The names a top-level statement assigns before any word uses them (`G=git; $G ...`):
+    only there has the value surely replaced the environment's. One assigned as a prefix (`G=git
+    true`), in a subshell, group, body or branch, after `&&`, `||`, `|` or `&`, or before a `|`
+    or `&`, may still be the environment's where it is used. A `{` or `}` word anywhere in a
+    segment opens or closes a block (`f() { G=ls; }`, `function f {`); a `for` at the top level
+    gives its name a value."""
+    certain: set[str] = set()
+    used: set[str] = set()
+    blocks = parens = 0
+    start, count = 0, len(tokens)
+    while start <= count:
+        end = start
+        while end < count and tokens[end] not in SEPARATORS:
+            end += 1
+        segment = tokens[start:end]
+        before = tokens[start - 1] if start else ";"
+        after = tokens[end] if end < count else ";"
+        if (
+            segment and not blocks and not parens and before == ";" and after in STATEMENT_AFTER
+            and all(ASSIGNMENT.match(word) for word in segment)
+        ):
+            for word in segment:
+                used.update(VARIABLE_USE.findall(word))  # `G=$G:x` reads it first
+                name = ASSIGNMENT.match(word).group(1)
+                if name not in used:
+                    certain.add(name)
+        else:
+            if (
+                segment[:1] == ["for"] and len(segment) > 1 and not blocks and not parens and before == ";"
+                and NAME_WORD.fullmatch(segment[1]) and segment[1] not in used
+            ):
+                certain.add(segment[1])  # `for c in status log; do git $c; done`
+            for word in segment:
+                used.update(VARIABLE_USE.findall(word))
+        if segment and segment[0] in OPENING - {"{"}:
+            blocks += 1
+        elif segment and segment[0] in CLOSING - {"}"}:
+            blocks = max(0, blocks - 1)
+        blocks += segment.count("{")
+        blocks = max(0, blocks - segment.count("}"))
+        if end < count and tokens[end] == "(":
+            parens += 1
+        elif end < count and tokens[end] == ")":
+            parens = max(0, parens - 1)
+        start = end + 1
+    return certain
 
 
 def assigned_values(tokens: list[str], text: str, inherited: dict | None = None) -> dict[str, Value]:
@@ -187,8 +245,12 @@ def assigned_values(tokens: list[str], text: str, inherited: dict | None = None)
             and not ifs
         )
 
+    certain = certain_names(tokens)
     table = {
-        name: Value(frozenset(values), name in unknown, name in unknown and branch_only(name))
+        name: Value(
+            frozenset(values), name in unknown, name in unknown and branch_only(name),
+            name not in certain,
+        )
         for name, values in candidates.items()
     }
     if sets_positional(tokens):
@@ -198,7 +260,9 @@ def assigned_values(tokens: list[str], text: str, inherited: dict | None = None)
             mine = table[name]
             branch = (mine.branch or not mine.unknown) and (value.branch or not value.unknown)
             unknown_either = mine.unknown or value.unknown
-            table[name] = Value(mine.candidates | value.candidates, unknown_either, unknown_either and branch)
+            table[name] = Value(
+                mine.candidates | value.candidates, unknown_either, unknown_either and branch, mine.bare or value.bare
+            )
         else:
             table[name] = value
     return table

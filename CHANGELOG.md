@@ -75,7 +75,10 @@
   - variables, read by every value the command gives them
     (`P=push; P=status true; git $P --force origin main`, `c='gh pr'; $c merge
     12`), wherever they stand in a word (`F=force; git push --$F origin
-    main`), and a function's positional parameters by the call's words. A
+    main`), and a function's positional parameters by the call's words; as
+    the command word or git's subcommand, a variable that may still hold the
+    session's value is read as the session's too (`(G=ls); $G commit -n`,
+    `P=status true; git $P --force origin main`). A
     subcommand the guard cannot read (`git $(echo push)`, `git "$@"`) blocks,
     and so does a push word the guard cannot read: a substitution (`git push
     origin main $(echo --force)`) other than the current branch's, a

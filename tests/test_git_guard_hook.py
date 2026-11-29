@@ -37,6 +37,7 @@ import verify_record  # noqa: E402
 import guard_base  # noqa: E402
 import gh_args  # noqa: E402
 import shell_tokens  # noqa: E402
+import shell_values  # noqa: E402
 sys.path.pop(0)
 
 STATE_FILES = git_guard.STATE_FILES
@@ -3764,6 +3765,50 @@ class GitGuardHookTests(unittest.TestCase):
         with self.assertRaises(git_guard.Blocked) as raised:
             git_guard.evaluate("G=git; $G push --force origin main", feature, {})
         self.assertIn("force-pushing main/master is not allowed", str(raised.exception))
+
+    def test_a_variable_that_may_still_be_the_environments_is_read_as_one_too(self) -> None:
+        # a name no top-level statement assigns before its use may hold the session's value there
+        # (a subshell, a prefix, a branch, a body): the command word and git's subcommand are read
+        # as an environment name's too
+        feature = str(self.feature)
+
+        def code(command: str) -> int:
+            try:
+                git_guard.evaluate(command, feature, {})
+            except git_guard.Blocked:
+                return 2
+            return 0
+
+        for command in (
+            "(G=ls); $G commit -n -m x",
+            "G=ls true; $G commit -n -m x",
+            "cd . && G=ls; $G commit -n -m x",
+            "if true; then G=ls; fi; $G commit -n -m x",
+            "f() { G=ls; }; f; $G commit -n -m x",
+            "f() { :; G=ls; }; $G commit -n -m x",
+            "function f { :; G=ls; }; $G commit -n -m x",
+            "(for G in ls; do :; done); $G commit -n -m x",
+            "while false; do G=ls; done; $G commit -n -m x",
+            "(P=status); git $P --force origin main",
+            "P=status true; git $P --force origin main",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(2, code(command))
+        for command in (
+            "G=ls; $G commit.txt",
+            "PY=python3; $PY -m pytest -q",
+            "P=status; git $P",
+            "cd . && P=python3 && $P -m pytest",
+            "for c in status log; do git $c; done",
+            "if true; then P=log; fi; git $P -1",
+            '[ -n "$X" ] && E=vi; $E notes.md',
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(0, code(command))
+        tokens = shell_tokens.join_toplevel(shell_tokens.tokenize("G=ls; (H=x); I=y true; J=$J:z; $G $H $I $J"))
+        self.assertEqual({"G"}, shell_values.certain_names(tokens))
+        tokens = shell_tokens.join_toplevel(shell_tokens.tokenize("for c in a; do :; done; f() { :; K=x; }; echo for L"))
+        self.assertEqual({"c"}, shell_values.certain_names(tokens))
 
     def test_the_guards_queries_never_take_the_commands_inline_config(self) -> None:
         argv, _workdir = guard_base.git_base({"workdir": "/x", "configs": ["core.fsmonitor=touch m", "alias.x=y"]})

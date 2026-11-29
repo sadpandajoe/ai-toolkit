@@ -219,7 +219,10 @@ checks nothing is visible in the record. Its known limits:
   subcommand (`P="push --force origin main"; git $P`, `CMD="git push"; $CMD
   --force origin main`). A variable the command never touches is the session
   environment's, set by the user, and keeps the readings above (`git $X
-  status`). git's subcommand as an expansion the guard cannot read (a
+  status`). So does, as the command word and git's subcommand, one that no
+  top-level statement assigns before its use, which may still hold the
+  session's value there: a prefix (`G=ls true; $G commit -n`), a subshell,
+  a branch, a body, or a list after `&&`, `||`, `|` or `&`. git's subcommand as an expansion the guard cannot read (a
   substitution, an operator form, an array, `$@` after `set`, a variable set
   by `read`, `printf -v` or to a value that is not literal) blocks: write it
   literally. A command word the command sets to a value the guard cannot read

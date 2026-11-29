@@ -42,17 +42,22 @@ XARGS_PLACING = ("-I", "-i", "-J", "--replace")  # xargs puts its stdin's words 
 STDIN_WORD = "{}"  # the words xargs appends, read as the placeholder `find -exec` fills
 
 
-def subcommand_readings(word: str, shell_vars: dict) -> list[str]:
+def subcommand_readings(word: str, shell_vars: dict, values: dict | None = None) -> list[str]:
     """The git subcommands a word may be: itself, a variable set in the same command (`P=push; git
     $P`), what an expansion may come out as (`${S:-push}`), or, for an expansion the guard cannot
-    read, both `push` and `commit`, so either check runs."""
+    read, both `push` and `commit`, so either check runs. A variable that may still hold the
+    environment's value (`(P=status); git $P`, `shell_values.Value.bare`) is read both ways."""
     name = shell_var_name(word)
+    held: list[str] = []
     if name is not None and name in shell_vars:
-        return [shell_vars[name]]
+        held = [shell_vars[name]]
+        value = (values or {}).get(name)
+        if value is None or not value.bare:
+            return held
     if "$" not in word and "`" not in word:
         return [word]
     known = sorted(shell_tokens.may_be(word, {"push", "commit", "add", "stage", "send-pack"}))
-    return known or ["push", "commit"]
+    return held + [subcommand for subcommand in known or ["push", "commit"] if subcommand not in held]
 
 
 def git_word_after(tokens: list[str], k: int, end: int) -> int:
@@ -1119,7 +1124,8 @@ def parse_git_actions(
                 command_start
                 and ("$" in token or "`" in token)
                 and not (token.startswith("`") and token.count("`") % 2)  # a span `span_tail` reads past
-                and not (head_value is not None and head_value.candidates and not head_value.unknown)
+                # (a name set to literal words that may still hold the environment's is read as one)
+                and not (head_value is not None and head_value.candidates and not head_value.unknown and not head_value.bare)
             ):
                 actions.extend(maybe_git(i))  # `$GIT push`, `"$(command -v git)" push`: it may be git
             if command_start and shell_tokens.may_vanish(token) and i + 1 < count and tokens[i + 1] not in SEPARATORS:
@@ -1241,9 +1247,10 @@ def parse_git_actions(
                 action["index"] = positions[j]
                 action["args"] = with_stdin(words[j + 1 :])
                 actions.extend(subcommand_value_readings(opt, words[j + 1 :], action))
-                guessed = ("$" in opt or "`" in opt) and shell_var_name(opt) not in shell_vars
-                for subcommand in subcommand_readings(opt, shell_vars):
+                held = shell_vars.get(shell_var_name(opt) or "")
+                for subcommand in subcommand_readings(opt, shell_vars, values):
                     # (`guessed`: an expansion read as push or commit, so either check runs)
+                    guessed = ("$" in opt or "`" in opt) and subcommand != held
                     actions.append({**action, "subcommand": subcommand, "guessed": guessed})
                 break
             if push_only:
