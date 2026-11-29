@@ -8,9 +8,11 @@ callers keep their readings of it.
 A name the command touches gets a `Value`: every literal value assigned to it anywhere in the
 command (a union, so last-write order, subshells, conditionals and prefix assignments cannot hide
 one: `P=push; P=status true; git $P` may be `push`), and `unknown` when it may also hold something
-else: a value that is not literal, an append, an array, a write the table does not read (`read P`,
-`printf -v P`, `unset P`, `${P:=x}`, `declare -n`), an assignment inside nested text, a `source`,
-`.` or `eval` in command position, or any mention of `IFS`. `for NAME in words` gives the words.
+else: a value that is not literal, an append, an array, a write the table does not read (an
+operand of a builtin that assigns, `token_writes`: `read P`, `printf -vP`, `unset P`, `declare -n`;
+`${P:=x}`, arithmetic that assigns, a `{P}` redirection), an assignment inside nested text, a
+`source`, `.` or `eval` in command position, or any mention of `IFS`. `for NAME in words` gives the
+words. A name that is only a word of another command (`git tag "$tag"`) writes nothing.
 A name no top-level statement assigns before its use (`(G=ls); $G`, `G=ls true; $G`) is `bare`:
 the environment's value may stand there too, and the command word and git's subcommand are read
 as they are for a name the command never touches.
@@ -21,7 +23,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
-from shell_lex import CURRENT_BRANCH_SUBSTITUTIONS, KEYWORDS, SEPARATORS
+from shell_lex import CURRENT_BRANCH_SUBSTITUTIONS, KEYWORDS, REDIRECTIONS, SEPARATORS, tokenize
 
 NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 NAME_WORD = re.compile(NAME)
@@ -32,7 +34,6 @@ UNREADABLE_VALUE = re.compile(r"[$`;&|<>()*?\[\\\n'\"]")
 VARIABLE_USE = re.compile(rf"\$\{{?({NAME})")
 IDENTIFIER = re.compile(rf"(?<![A-Za-z0-9_]){NAME}")
 ASSIGNMENT_START = set(" \t\n;&|(`'\"")  # what may stand before `NAME=` that starts a word
-READABLE_HEADS = {"export", "readonly"}  # a bare `export NAME` keeps the value
 CLEARING_HEADS = {"source", ".", "eval"}  # may assign anything
 POSITIONAL = "@"  # the table's key for the positional parameters (`set -- ...`)
 # `NAME=$(git branch --show-current)` (quoted or not, any spelling `check_push` reads as the branch)
@@ -70,19 +71,6 @@ def command_position(tokens: list[str], index: int) -> bool:
     return back < 0 or tokens[back] in SEPARATORS or tokens[back] in KEYWORDS or tokens[back] in {"then", "do", "else"}
 
 
-def segment_heads(tokens: list[str]) -> list[str | None]:
-    """For each token, the first non-assignment word of its segment (so far), in one pass."""
-    heads: list[str | None] = []
-    head: str | None = None
-    for token in tokens:
-        if token in SEPARATORS:
-            head = None
-        elif head is None and not ASSIGNMENT.match(token):
-            head = token
-        heads.append(head)
-    return heads
-
-
 def sets_positional(tokens: list[str]) -> bool:
     """Whether a `set` in command position has `--` or an operand (`set -- a b`, `set a b`;
     `set -euo pipefail` does not)."""
@@ -100,6 +88,65 @@ def sets_positional(tokens: list[str]) -> bool:
             return True
         continue
     return False
+
+
+# the builtins that write the variables they name, from bash's manual: `read`, `printf -v`,
+# `mapfile`/`readarray`, `getopts`, `declare`/`typeset`/`local` (and `-n`, a name for another), `unset`,
+# `let`, `wait -p`, `select` and `coproc`. `export` and `readonly` keep the value; `for` is read above
+WRITING_HEADS = {
+    "read", "printf", "mapfile", "readarray", "getopts", "declare", "typeset", "local", "unset", "let", "wait",
+    "select", "coproc",
+}
+NAMEREF_HEADS = {"declare", "typeset", "local"}
+ARITHMETIC = re.compile(r"\(\((.*?)\)\)", re.S)
+ARITHMETIC_WRITE = re.compile(r"(?<![=!<>])=(?!=)|\+\+|--|[-+*/%&|^]=|<<=|>>=")
+FD_NAME = re.compile(rf"^\{{({NAME})\}}")  # `{N}>file`: bash puts the descriptor in N
+NESTED_WRITES_DEPTH = 3
+SPACE = re.compile(r"\s")
+
+
+def token_writes(tokens: list[str], names: set[str], depth: int = 0) -> set[str]:
+    """The names in `names` these words write: an operand of a builtin that assigns, in its segment
+    (`read -r N`, `printf -vN`, `unset N`, `getopts f N`), any name in a nameref declaration
+    (`declare -n N=X`) or in `let`'s arguments, and a `{N}` redirection. A word with whitespace is
+    read as text the same way (`trap 'read N' DEBUG`); one that does not tokenize writes every name
+    it mentions. A name that is only a word of another command (`git tag "$tag"`) writes nothing."""
+    written: set[str] = set()
+    writer: str | None = None
+    nameref = False
+    for index, token in enumerate(tokens):
+        if token in SEPARATORS:
+            writer, nameref = None, False
+            continue
+        fd = FD_NAME.match(token) if token[:1] == "{" else None
+        if fd and fd.group(1) in names and (
+            token[fd.end() : fd.end() + 1] in {"<", ">"} or (index + 1 < len(tokens) and tokens[index + 1] in REDIRECTIONS)
+        ):
+            written.add(fd.group(1))
+        if SPACE.search(token):
+            if depth >= NESTED_WRITES_DEPTH:
+                written |= {name for name in IDENTIFIER.findall(token) if name in names}
+                continue
+            try:
+                written |= token_writes(tokenize(token), names, depth + 1)
+            except ValueError:
+                written |= {name for name in IDENTIFIER.findall(token) if name in names}
+            continue
+        if writer is None:
+            if token in WRITING_HEADS:
+                writer = token
+            continue
+        if writer in NAMEREF_HEADS and token[:1] == "-" and token[1:2] != "-" and "n" in token[1:]:
+            nameref = True
+        if writer == "let" or nameref:
+            written |= {name for name in IDENTIFIER.findall(token) if name in names}
+            continue
+        word = token.split("[", 1)[0]  # `unset 'a[0]'`, `read -a N`
+        if word in names:
+            written.add(word)
+        elif word[:1] == "-":
+            written |= {word[cut:] for cut in range(2, len(word)) if word[cut:] in names}  # `printf -vN`
+    return written
 
 
 OPENING = {"if", "while", "until", "for", "case", "select", "{"}
@@ -193,14 +240,11 @@ def assigned_values(tokens: list[str], text: str, inherited: dict | None = None)
                 position += 1
 
     used = set(VARIABLE_USE.findall(text)) | set(candidates)
-    heads = segment_heads(tokens)
-    readable_bare = {
-        token
-        for index, token in enumerate(tokens)
-        if (heads[index] in READABLE_HEADS or (index and tokens[index - 1] == "for")) and NAME_WORD.fullmatch(token)
-    }
     text_assignments: dict[str, int] = {}
-    written: set[str] = set()
+    written: set[str] = token_writes(tokens, used)
+    for match in ARITHMETIC.finditer(text):
+        if ARITHMETIC_WRITE.search(match.group(1)):
+            written |= {name for name in IDENTIFIER.findall(match.group(1)) if name in used}  # `((N=1))`
     for match in IDENTIFIER.finditer(text):  # one pass over every name in the text
         name = match.group(0)
         if name not in used:
@@ -215,10 +259,6 @@ def assigned_values(tokens: list[str], text: str, inherited: dict | None = None)
             continue  # `${N}`, `${N:-x}`, `${N#x}`
         if (text[end : end + 1] == "=" or text[end : end + 2] == "+=") and (not before or before in ASSIGNMENT_START):
             text_assignments[name] = text_assignments.get(name, 0) + 1
-            continue
-        if name in readable_bare:
-            continue
-        written.add(name)  # `read N`, `unset N`, `printf -v N`, `((N=1))`, `declare -n N`
     for name in used:
         if name not in candidates and name not in written:
             continue  # only ever expanded: the environment's (the user's)
@@ -272,7 +312,7 @@ def unread_reference(word: str, table: dict) -> str | None:
     """Why `word` holds a value the command makes that the guard cannot read, or None: a variable
     the command sets to what it cannot read (`read`, an array, a substitution, another variable;
     not one set only to the current branch), one transformed by the shell (`${F,,}`, `${F:-x}`), an
-    indirect expansion (`${!F}`), or a positional parameter that `set` gives. A variable the
+    indirect expansion (`${!F}`), or a positional parameter `set` or `shift` moves. A variable the
     command never touches is the session environment's, and reads as the callers read it."""
     for match in REFERENCE.finditer(word):
         if match.group(1) == "!":

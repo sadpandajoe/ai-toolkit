@@ -84,7 +84,9 @@
     origin main $(echo --force)`) other than the current branch's (glued to a
     word too: `HEAD:$(git branch --show-current)`), a
     placeholder (`... | xargs git push origin main`), or a value it cannot
-    follow (`G=$F`, an array, `read`). A push word glued to an expansion is
+    follow (`G=$F`, an array, `read`, `printf -vF`, `declare -n F=X`; a
+    name that is only a word of another command is read by its value: `tag=v1;
+    git tag "$tag" && git push origin "$tag"`). A push word glued to an expansion is
     read with it empty too (`git push origin main ${X}--force`). Pushing a tag
     through a substitution now blocks: push it by name;
   - a command with a quoted operator, read again by its pieces: each keeps

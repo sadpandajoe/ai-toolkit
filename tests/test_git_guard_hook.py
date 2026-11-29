@@ -3884,6 +3884,44 @@ class GitGuardHookTests(unittest.TestCase):
                     code = 2
                 self.assertEqual(expected, code)
 
+    def test_a_name_is_written_only_by_a_builtin_that_assigns_it(self) -> None:
+        # `tag` in `git tag "$tag"` is a word of git's, not a write: the value is read; `read`,
+        # `printf -v`, a nameref, a `{N}` redirection and arithmetic write the name
+        feature = str(self.feature)
+
+        def code(command: str) -> int:
+            try:
+                git_guard.evaluate(command, feature, {})
+            except git_guard.Blocked:
+                return 2
+            return 0
+
+        for command in (
+            'branch=$(git branch --show-current); git push -u origin "$branch"',
+            'current=$(git branch --show-current); git push origin "$current"',
+            'tag=v1.2.3; git tag "$tag" && git push origin "$tag"',
+            "tag=v1.2.3; git tag -a $tag -m release; git push origin $tag",
+            "remote=origin; git remote -v; git push $remote feature",
+            "branch=feature; git branch -D old; git push origin $branch",
+            "version=1.2.3; npm version $version; git push origin v$version",
+            'tag=feature; git commit -m "bump tag"; git push origin $tag',
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(0, code(command))
+        for command in (
+            "F=x; read F <<< --force; git push origin main $F",
+            "tag=x; read -r tag <<< +main; git push origin $tag",
+            "printf -vF %s --force; git push origin main $F",
+            "X=--force; declare -n F=X; git push origin main $F",
+            "trap 'read F <<< --force' DEBUG; git push origin main $F",
+            "exec {F}>/dev/null; git push origin main $F",
+            "(( F = 1 )); git push origin main $F",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(2, code(command))
+        tokens = shell_tokens.tokenize("read -r a; git tag b; printf -vc x; declare -n d=e; trap 'unset f' EXIT")
+        self.assertEqual({"a", "c", "d", "e", "f"}, shell_values.token_writes(tokens, {"a", "b", "c", "d", "e", "f"}))
+
     def test_a_piece_read_again_keeps_the_current_branch_substitution(self) -> None:
         # a quoted operator makes the guard read each piece again: the current branch's
         # substitution is still the current branch there

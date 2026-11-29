@@ -226,7 +226,9 @@ checks nothing is visible in the record. Its known limits:
   session's value there: a prefix (`G=ls true; $G commit -n`), a subshell,
   a branch, a body, or a list after `&&`, `||`, `|` or `&`. git's subcommand as an expansion the guard cannot read (a
   substitution, an operator form, an array, `$@` after `set`, a variable set
-  by `read`, `printf -v` or to a value that is not literal) blocks: write it
+  by `read`, `printf -v` or another builtin that assigns, or to a value that is
+  not literal; a name that is only a word of another command, `git tag
+  "$tag"`, is no write) blocks: write it
   literally. A command word the command sets to a value the guard cannot read
   is read as `git push`/`git commit` for an explicit main destination, a
   ref-wide flag or a long `--no-verify`, and the text that can be its value
