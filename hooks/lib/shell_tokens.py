@@ -331,28 +331,49 @@ def decoded_escapes(text: str) -> str:
         return text
 
 
+def matching_closes(tokens: list[str]) -> list[int | None]:
+    """For each `(` token, the index of the `)` that closes it (None when none does). Kept on a
+    `Tokens` list: `substitution_body` runs once per nested segment, and rescanning each group
+    made 5,000 nested `$(` quadratic."""
+    cached = getattr(tokens, "closes", None)
+    if cached is not None and len(cached) == len(tokens):
+        return cached
+    closes: list[int | None] = [None] * len(tokens)
+    opened: list[int] = []
+    for index, token in enumerate(tokens):
+        if token == "(":
+            opened.append(index)
+        elif token == ")" and opened:
+            closes[opened.pop()] = index
+    try:
+        tokens.closes = closes  # type: ignore[attr-defined]
+    except AttributeError:
+        pass  # a plain list: matched again on the next call
+    return closes
+
+
 def substitution_body(tokens: list[str], first: int, wanted: int) -> str | None:
     """The text of the `wanted`-th top-level `$(...)` (counted from 1) of the command whose first
     token is `first`, or None when there is none."""
-    depth = seen = 0
-    start = None
-    for index in range(first, len(tokens)):
+    closes = matching_closes(tokens)
+    seen = 0
+    index = first
+    while index < len(tokens):
         token = tokens[index]
         if token == "(":
-            if depth == 0 and opens_substitution(tokens, index):
+            close = closes[index]
+            if opens_substitution(tokens, index):
                 seen += 1
                 if seen == wanted:
-                    start = index + 1
-            depth += 1
-        elif token == ")":
-            depth -= 1
-            if depth < 0:
-                return None
-            if depth == 0 and start is not None:
-                return " ".join(tokens[start:index])
-        elif depth == 0 and token in SEPARATORS:
+                    return " ".join(tokens[index + 1 : close] if close is not None else tokens[index + 1 :])
+            if close is None:
+                return None  # an unclosed group runs to the end: no later top-level `$(`
+            index = close + 1
+        elif token == ")" or token in SEPARATORS:
             return None
-    return " ".join(tokens[start:]) if start is not None else None
+        else:
+            index += 1
+    return None
 
 
 def strip_prefixes(segment: list[str], *, scan: bool = False) -> tuple[list[str], Effects]:
