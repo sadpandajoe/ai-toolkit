@@ -409,6 +409,39 @@ checks nothing is visible in the record. Its known limits:
   a sourced file's `cd`, `CDPATH`, `pushd +N`, `cd ~-`,
   `C=cd; $C X`, `trap 'cd X' DEBUG` and `eval "$X"` are not
   followed;
+- spellings the guard does not read, holes main has too, named rather than
+  read one by one (a static tripwire cannot close every bash spelling; the
+  PR's bar since its tenth review is regressions, over-blocks and crashes):
+  - variables the shell sets itself, read as the session's: `$REPLY` after
+    `read`, `$_`, `$OPTARG`, `$MAPFILE`, `$BASH_REMATCH`;
+  - xargs' placeholder where no push word or commit path stands (`xargs -I %
+    git % --force origin main`, `git config % ...`), `parallel "git push ...
+    {}" ::: main`, and `gxargs`;
+  - positional parameters split inside `sh -c` text (`sh -c 'git push $1' _
+    '--force origin main'`), `$0`'s default (`bash -c '... ${0:-x}' --force`),
+    `"${@:2}"` as the command, `${1@E}`, and a word after `shift` that is not a
+    push word;
+  - a function whose `{` is on the next line, or whose body is `( ... )`, `if`
+    or `for`, read as no function;
+  - `eval` with several words, one holding a space (`eval 'git push' --force
+    origin main`);
+  - git through a second variable or a value with more words (`H=$G`,
+    `G='git -c x=y'`, `${G}t`), and `X=eval; Y=$X; $Y`, `X=ev; ${X}al`;
+  - a hook or config variable set inside `bash -c` text or through a
+    command or name an expansion holds (`N=HUSKY; export $N`, `command export
+    $A=0`, `/usr/bin/env $E`, `X=export; $X HUSKY=0`), allexport turned on
+    another way (`set -eo allexport`, `bash -c -a`, `SHELLOPTS=allexport`), and
+    arithmetic or default writes (`((HUSKY--))`, `${HUSKY:=0}`); the doubt
+    rule applies to every commit or push in the command, before the write too;
+  - an empty expansion glued to a word that is no push word or config key
+    (`git merge ${X}--no-verify x`, `git pull ${X}--no-verify`, `git am
+    ${X}-n`, `git -c${X} core.hooksPath=...`), and a key built by a
+    substitution (`core.hooks$(echo P)ath`);
+  - an alias the command writes and then runs behind a wrapper (`setsid git
+    ci`) or writes into a config file directly;
+  - fish's and pwsh's grammar beyond `(`, `$` and fish's exporting `set`
+    (escapes, `set --global --export`, `iex`, `Start-Process`, `origin,main`,
+    an en dash for `-`), and pwsh fed its command on stdin (`... | pwsh`);
 - it checks the local commit, while the PR shows the pushed branch;
 - the could-not-start rule reads only the first word, so a check that goes on to
   run more after a missing first program (`"no-such-tool; exit 127"`), a leading

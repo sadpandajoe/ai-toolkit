@@ -4111,6 +4111,25 @@ class GitGuardHookTests(unittest.TestCase):
             )
         )
 
+    def test_ordinary_commands_round_ten_blocked_are_read(self) -> None:
+        # a positional default, a `(` in single quotes in pwsh text, a replace string in a commit
+        # message, and a quoted `'|'` that is no pipe
+        self.verdicts(
+            (
+                ('f() { git push origin "${1:-feature}"; }; f', 0),
+                ('f() { git push origin "${1:-feature}"; }; f +main', 2),
+                ("f() { git push ${1:-} origin main; }; f --force", 2),
+                ("f() { git push origin ${1:-$B}; }; f", 2),
+                ("pwsh -Command \"git commit -m 'fix (scope): x'\"", 0),
+                ('pwsh -c "git commit -m (Get-Date)"', 2),
+                ("xargs -I{} git commit -m {}", 0),
+                ("echo --force | xargs -I % git push % origin main", 2),
+                ("echo PLAN.md | xargs -I % git add % && git commit -m x", 2),
+                ("awk -F '|' '{print $1}' in.txt > out.txt && git add out.txt && git commit -m regen", 0),
+                ("echo 'git commit -n -m x' | $SHELL", 2),
+            )
+        )
+
     def test_a_piece_read_again_keeps_the_current_branch_substitution(self) -> None:
         # a quoted operator makes the guard read each piece again: the current branch's
         # substitution is still the current branch there

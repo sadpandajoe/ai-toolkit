@@ -71,7 +71,7 @@ empty, so `git push origin main ${X}--force` blocks, and a word the command make
 values or blocks: `F=--force; git push origin main $F`, `$(echo --force)`), the words of a push
 guessed twice that the guard cannot read (git behind an expansion and its subcommand from one:
 `$X $(command -v gh) pr edit -b "$(...)"` is read by its literal words), a git alias defined
-in a file the hook cannot read, `gh api` writes other than merging, readying or opening a PR,
+in a file the hook cannot read, the bash spellings ARCHITECTURE's guard limits name one by one, `gh api` writes other than merging, readying or opening a PR,
 and programs that run git themselves are not seen. Directory changes follow `shell_tokens`' rules (`cd`, `pushd`, `git -C`,
 `env -C`): `cd -`, `popd`, a bare `pushd`, a target the shell expands, a `cd` that may
 not have run (after `||`, after `&&` once the list ends, in a pipeline, in a list ended

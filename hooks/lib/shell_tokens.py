@@ -846,7 +846,9 @@ def commands(
     values = assigned_values(tokens, getattr(tokens, "cleaned", "") or text, _values)
     model = DirectoryModel(tokens, workdir, _untrusted)
     _untrusted = model.untrusted  # a nested payload walks under the same doubt
-    fed_any = _fed or stdin_fed(tokens, False) or any(token in PIPES for token in tokens)
+    # (with a quoted `'|'` about and no unquoted one in the text, no `|` here is a pipe)
+    real_pipe = getattr(tokens, "real_pipes", 1) > 0 or not _untrusted
+    fed_any = _fed or stdin_fed(tokens, False) or (real_pipe and any(token in PIPES for token in tokens))
     again = -1  # `command_spans` yields a command twice when a backtick may fold its words
 
     def printed(first: int, segment: list[str], rest: list[str], workdir: str | None) -> Iterator[Command]:
@@ -878,7 +880,7 @@ def commands(
         """A command for a shell reading a stdin script the guard does not see, or None."""
         # a stdin anywhere in the command may reach a shell in a group, a subshell, a body or a
         # payload (`{ bash; } <<< ...`, `... | (cd x && bash)`, `bash -c 'exec sh' <<EOF`)
-        own = stdin_fed(segment, first > 0 and tokens[first - 1] in PIPES)
+        own = stdin_fed(segment, first > 0 and tokens[first - 1] in PIPES and real_pipe)
         fed = fed_any or own
         plain_rest = drop_redirections(rest)
         unseen = unseen_script(plain_rest, fed, own)

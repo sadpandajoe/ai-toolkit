@@ -203,13 +203,14 @@ class Tokens(list):
     cleaned = ""  # the text the lexer read: comments, here-document bodies and descriptors gone
     backticks = True  # whether the text has a backtick no quote holds (a span `join_backtick_words` may fold)
     braces = True  # whether bash may expand a brace in the text (`unquoted_braces`)
+    real_pipes = 1  # the `|` the text has outside quotes (`unquoted_operators`)
 
 
 OPERATOR_CHARS = frozenset(";&|()<>")
 
 
-def unquoted_operators(text: str) -> int:
-    """Operator characters (`;&|()<>`) outside quotes, not escaped and not inside `${...}`.
+def unquoted_operators(text: str, chars: str | set = "") -> int:
+    """Operator characters (`;&|()<>`, or only `chars`) outside quotes, not escaped and not inside `${...}`.
 
     Those are the ones the lexer reads as operators and the shell reads as syntax.
     """
@@ -233,7 +234,7 @@ def unquoted_operators(text: str) -> int:
             braces += 1
         elif quote is None and braces and char == "}":
             braces -= 1
-        elif quote is None and not braces and char in OPERATOR_CHARS:
+        elif quote is None and not braces and char in (chars or OPERATOR_CHARS):
             count += 1
         index += 1
     return count
@@ -445,6 +446,7 @@ def tokenize(text: str) -> list[str]:
         for char in token
     )
     tokens.quoted_operators = bare != unquoted_operators(cleaned) or quoted_substitution_separator(cleaned)
+    tokens.real_pipes = unquoted_operators(cleaned, "|")  # none: every bare `|` came from a quote
     tokens.backticks = unquoted_backticks(cleaned) > 0
     tokens.braces = unquoted_braces(cleaned)
     tokens.cleaned = cleaned
@@ -478,6 +480,7 @@ def join_toplevel(tokens: list[str]) -> list[str]:
     joined.backticks = getattr(tokens, "backticks", True)
     joined.braces = getattr(tokens, "braces", True)
     joined.cleaned = getattr(tokens, "cleaned", "")
+    joined.real_pipes = getattr(tokens, "real_pipes", 1)
     index = 0
     while index < len(tokens):
         for words, replacement in READ_SUBSTITUTIONS:
