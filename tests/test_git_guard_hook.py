@@ -4130,6 +4130,51 @@ class GitGuardHookTests(unittest.TestCase):
             )
         )
 
+    def test_the_eleventh_reviews_findings_hold(self) -> None:
+        # a declaration's value, a redirection target and `getopts`' option string are no names;
+        # an unreadable value on a prefix reaches git only through what may run git; a default in a
+        # shell's text is the call's word; a real pipe is counted by quotes alone; xargs appends
+        # when its replace string is not where the words go
+        self.verdicts(
+            (
+                ("f() { local msg=$1; git commit -m \"$msg\"; }; f 'fix: x'", 0),
+                ('bump() { local v=$1; npm version "$v" --no-git-tag-version; git add -A; git commit -m "bump $v"; }; bump 1.2.3', 0),
+                ('TAG=v1.2.3; read -r OLD < "$VERSION_FILE"; git push origin $TAG', 0),
+                ('BR=feature; getopts "$OPTS" opt; git push origin $BR', 0),
+                ('BR=feature; PY=${PYTHON:-python3}; $PY -m pytest "$T"; git push origin $BR', 0),
+                ("declare G=git; P=push; setsid $G $P --force origin main", 2),
+                ("F=x; N=F; declare $N=--force; git push origin main $F", 2),
+                ("F=x; N=\"F G\"; read $N <<< '--force y'; git push origin main $F", 2),
+                ("F=x; O='-v F'; printf $O %s --force; git push origin main $F", 2),
+                ("F=x; O=-vF; printf $O %s --force; git push origin main $F", 2),
+                ("F=x; N=F; printf -v$N %s --force; git push origin main $F", 2),
+                ('F=x; R="builtin read"; $R F <<< --force; git push origin main $F', 2),
+                ("F=x; R=rea; ${R}d F <<< --force; git push origin main $F", 2),
+                ("F=x; declare -n R; N=F; R=$N; R=--force; git push origin main $F", 2),
+                ("HOME=$(mktemp -d) npm test && git commit -m x", 0),
+                ("HOME=`mktemp -d` npm test && git commit -m x", 0),
+                ("HOME=$(mktemp -d) git commit -m x", 2),
+                ("HOME=`mktemp -d`; git commit -m x", 2),
+                ("HUSKY=$(echo 0) sh -c 'git commit -m x'", 2),
+                ("f() { git commit -m x; }; HUSKY=$(echo 0) f", 2),
+                ("bash -c 'HUSKY=$(echo 0) git commit -m x'", 2),
+                ("HUSKY=$(echo 1) npm test && git commit -m x", 0),
+                ("sh -c 'git push origin main ${1:-x}' _ --force", 2),
+                ("bash -c 'git push origin \"${1:-feature}\"' _ :main", 2),
+                ("bash -c 'f() { git push origin \"${1:-feature}\"; }; f +main'", 2),
+                ("bash -c 'git push origin \"${1:-feature}\"' _ feature", 0),
+                (": ${x:-{}; echo 'git push -f origin main' | sh", 2),
+                ("fish -c \"echo \\\"it's\\\"; git push origin (echo +main); echo \\\"it's\\\"\"", 2),
+                ("pwsh -Command \"git commit -m 'fix (scope): x'\"", 0),
+                ("echo --force | xargs -J % git push origin main", 2),
+                ("echo --force | xargs -I % -I @ git push @ origin main", 2),
+                ("echo --force | xargs -I % -n 2 git push origin main", 2),
+                ("git log --format=%h -3 | xargs -I{} git cherry-pick {}", 0),
+                ("git config --unset${X} core.hooksPath", 2),
+                ("HUSKY=$X", 0),
+            )
+        )
+
     def test_a_piece_read_again_keeps_the_current_branch_substitution(self) -> None:
         # a quoted operator makes the guard read each piece again: the current branch's
         # substitution is still the current branch there

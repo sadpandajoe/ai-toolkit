@@ -236,8 +236,10 @@ checks nothing is visible in the record. Its known limits:
   text. Positional parameters are split in the same two places. A value is
   read wherever it stands in a word (`F=force; git push --$F origin main`), a
   function's positional parameters by the call's words (`f() { git push $1
-  origin main; }; f --force`; after `shift`, in an operator form such as
-  `${1:-x}` or `${@:2}`, or behind `${!#}` they are unread), and, in a push, a value with a space split too
+  origin main; }; f --force`, in a shell's text too; a literal default is
+  the call's word or the default, `${1:-feature}`, though not in a function
+  defined inside a shell's text; after `shift`, in another operator form such
+  as `${@:2}`, or behind `${!#}` they are unread), and, in a push, a value with a space split too
   (`F="origin +main"; git push $F`) and a word whose expansions are empty or
   take their default as each option or refspec it may then be (`git push
   origin main ${X}--force`, `--for${X}ce`). A push word the guard cannot read
@@ -245,9 +247,11 @@ checks nothing is visible in the record. Its known limits:
   the current branch (`$(git branch --show-current)`, `$(git rev-parse
   --abbrev-ref HEAD)`, `$(git symbolic-ref --short HEAD)`, glued to a word
   too, `HEAD:$(git branch --show-current)`, or a variable set only to one), a
-  placeholder another program fills in (`find -exec`'s `{}`, and behind
-  `xargs`, `parallel` or `fd -x` any word of git's, which may hold the replace
-  string: `xargs -I % git push % origin main`), and a variable the command sets in a
+  placeholder another program fills in (`find -exec`'s `{}`; behind `xargs`
+  a word that holds its replace string, the last `-I`, `-J`, `-i` or
+  `--replace` given, `xargs -I % git push % origin main`, and words appended
+  after git's when it has none, when no word holds it, or with `-n`, `-L` or
+  `-s` beside it; behind `parallel` or `fd -x` words appended), and a variable the command sets in a
   way the guard cannot follow (`G=$F`, an array, `read`, `${F,,}`, `${!F}`,
   `$@` after `set`). So a tag pushed through a substitution (`git push origin
   "v$(cat VERSION)"`) and an unforced push to a placeholder (`xargs -I{} git
@@ -308,7 +312,9 @@ checks nothing is visible in the record. Its known limits:
   -Command`). fish's and pwsh's text is read by bash's grammar, so text with
   `(`, `$` or fish's exporting `set` that pushes, commits or runs a gated `gh
   pr` blocks (`fish -c 'git push --force origin (echo main)'`, `pwsh -c
-  "git push --force origin ('ma'+'in')"`);
+  "git push --force origin ('ma'+'in')"`); a single-quoted string is literal
+  in both and is left out, where the text has no double quote, backslash or
+  backtick that could hold an apostrophe (`git commit -m 'fix (scope): x'`);
 - what git changes on the way to a later push or commit is read from one table
   of what is neutral (`git_effects`, with git 2.39's options in `git_options`):
   each subcommand's effect on the branch, the index, where a push with no
@@ -386,7 +392,9 @@ checks nothing is visible in the record. Its known limits:
   (`HUSKY=$(echo 0)`) counts as a skip, and a commit or push in a command that
   sets one of these variables where the guard cannot follow it to git blocks,
   wherever in the command it is set: by a builtin (`read`, `printf -v`), `for`,
-  an append, a value it cannot read on a command that may run git, in a
+  an append, a value it cannot read on a command that may run git (one that
+  names git, holds an expansion, or is a shell, `eval`, a wrapper or a
+  function the command defines; not `HOME=$(mktemp -d) npm test`), in a
   function body, group or branch, in `eval` or `trap` text, as a name an expansion builds
   (`export $A=0`, `env HUSKY${X}=0`), or behind `env` as a variable the
   command sets to an assignment (`E=HUSKY=0; env $E git commit`). An alias the
@@ -414,6 +422,9 @@ checks nothing is visible in the record. Its known limits:
   PR's bar since its tenth review is regressions, over-blocks and crashes):
   - variables the shell sets itself, read as the session's: `$REPLY` after
     `read`, `$_`, `$OPTARG`, `$MAPFILE`, `$BASH_REMATCH`;
+  - a default that holds a space, read as one word (`git push ${X:---force
+    origin main}`), and a function called with words inside backticks (``echo
+    `f +main` ``);
   - xargs' placeholder where no push word or commit path stands (`xargs -I %
     git % --force origin main`, `git config % ...`), `parallel "git push ...
     {}" ::: main`, and `gxargs`;

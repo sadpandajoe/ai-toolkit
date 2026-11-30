@@ -1057,9 +1057,12 @@ def config_writes(args: list[str]) -> list[tuple[str, str | None]]:
             operands.extend(args[index:])
             break
         if not arg.startswith("-") or arg == "-":
-            operands.append(arg)
-            continue
-        for option, attached, whole in config_options(arg):
+            if not ("$" in arg or "`" in arg) or not any(form.startswith("-") for form in shell_lex.residues(arg)):
+                operands.append(arg)
+                continue
+        # an option word with an expansion is read in each form it may come out as (`--unset${X}`)
+        forms = [arg] + sorted(form for form in shell_lex.residues(arg) if form.startswith("-")) if "$" in arg or "`" in arg else [arg]
+        for option, attached, whole in (found for form in forms for found in config_options(form)):
             if option in CONFIG_VALUE_OPTIONS:
                 index += 0 if attached is not None else 1
             elif option in CONFIG_ACTIONS:

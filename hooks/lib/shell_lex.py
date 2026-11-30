@@ -240,6 +240,27 @@ def unquoted_operators(text: str, chars: str | set = "") -> int:
     return count
 
 
+def quoteless_pipes(text: str) -> int:
+    """`|` characters outside single and double quotes, not escaped: quotes alone are followed, so
+    a brace a `${...}` leaves open (`${x:-{}`) hides none (`unquoted_operators` would)."""
+    count = 0
+    quote: str | None = None
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\" and quote != "'":
+            index += 2
+            continue
+        if quote is None and char in "'\"":
+            quote = char
+        elif quote == char:
+            quote = None
+        elif quote is None and char == "|":
+            count += 1
+        index += 1
+    return count
+
+
 def unquoted_backticks(text: str) -> int:
     """Backticks outside quotes and not escaped: the only ones that open a command-substitution
     span the words of a command can be folded over (`'a`b'` and `\\`` open none)."""
@@ -446,7 +467,7 @@ def tokenize(text: str) -> list[str]:
         for char in token
     )
     tokens.quoted_operators = bare != unquoted_operators(cleaned) or quoted_substitution_separator(cleaned)
-    tokens.real_pipes = unquoted_operators(cleaned, "|")  # none: every bare `|` came from a quote
+    tokens.real_pipes = quoteless_pipes(cleaned)  # none: every bare `|` came from a quote
     tokens.backticks = unquoted_backticks(cleaned) > 0
     tokens.braces = unquoted_braces(cleaned)
     tokens.cleaned = cleaned

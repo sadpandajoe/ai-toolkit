@@ -47,24 +47,36 @@ XARGS_VALUE_LETTERS = set("IJLnPsdEaRS")
 XARGS_GLUED_LETTERS = set("iel")
 
 
-def xargs_replace(words: list[str]) -> str | None:
-    """The replace string xargs' options give (`-I %`, `-IX`, `-J %`, `-i`, `-iR`, `--replace=R`),
-    or None: without one, xargs puts the words it reads after the command's."""
+def xargs_replace(words: list[str]) -> tuple[str | None, bool]:
+    """The replace string xargs' options give (`-I %`, `-IX`, `-J %`, `-i`, `-iR`, `--replace=R`;
+    the last one wins), or None, and whether xargs may append the words it reads as well: without a
+    replace string it does, and so may GNU's with a count option beside it (`-n`, `-L`, `-s`)."""
+    replace: str | None = None
+    counted = False
     for index, word in enumerate(words):
         if word == "--replace" or word.startswith("--replace="):
-            return word.partition("=")[2] or "{}"
+            replace = word.partition("=")[2] or "{}"
+            continue
+        if word.startswith(("--max-args", "--max-lines", "--max-chars")):
+            counted = True
+            continue
         if not word.startswith("-") or word.startswith("--") or word == "-":
             continue
         for position, letter in enumerate(word[1:], 1):
             glued = word[position + 1 :]
             if letter in "IJ":
-                value = glued or (words[index + 1] if index + 1 < len(words) else "")
-                return value or None
+                replace = glued or (words[index + 1] if index + 1 < len(words) else "") or None
+                break
             if letter == "i":
-                return glued or "{}"
+                replace = glued or "{}"
+                break
+            if letter in "nLls":
+                counted = True
             if letter in XARGS_VALUE_LETTERS or letter in XARGS_GLUED_LETTERS:
                 break  # the rest of the word (or the next one) is its value
-    return None
+    return replace, replace is None or counted
+
+
 # the variables that tell a hook manager to skip hooks, or move git's config: set where the walker
 # does not carry them to git (`env_write_doubt`), a commit or push may skip its hooks
 # a command word that runs text or the words after it, read as the command when a variable holds it
@@ -94,6 +106,8 @@ def env_write_doubt(tokens: list[str], values: dict) -> str | None:
         return None  # no such variable named, and no name an expansion builds
     names = set(SENSITIVE_ENV)
     top = shell_values.top_level_flags(tokens)
+    functions = {tokens[k] for k in range(len(tokens) - 1) if tokens[k + 1] == "()"}  # `f() { ... }`
+    assigned_here = {match.group(1) for match in map(shell_values.ASSIGNMENT.match, tokens) if match}
     count = len(tokens)
     # the builtins the walker reads where they stand at the top level (`unset HOME`, `declare -x
     # HOME=/x`): their segments are left out of the builtin scan
@@ -122,9 +136,16 @@ def env_write_doubt(tokens: list[str], values: dict) -> str | None:
             if shell_values.command_position(tokens, index) and ("$" in match.group(3) or "`" in match.group(3)):
                 # `HUSKY=$(echo 0) git commit`: the lexer cuts the prefix from its command at the `(`;
                 # a prefix of a command that runs no git it can see (`HOME=$PWD/x npm ci`) is no doubt
-                words = shell_tokens.command_words(tokens, index, merge=True)[0]
+                words = shell_lex.join_backtick_words(shell_tokens.command_words(tokens, index, merge=True)[0])
                 command = list(itertools.dropwhile(lambda word: bool(shell_values.ASSIGNMENT.match(word)), words))
-                if any(is_git_executable(word) or "$" in word or "`" in word for word in command):
+                runs_text = bool(command) and (
+                    shell_tokens.head_name(command[0]) in REREAD_HEADS | RUNNING_WRAPPERS | STARTS_COMMANDS
+                    or command[0] in functions
+                )
+                if runs_text or any(
+                    is_git_executable(word) or "$" in word or "`" in word or shell_tokens.WORD_GIT.search(word) for word in command
+                ):
+                    # (a shell, `eval`, a wrapper or a function the command defines may run git too)
                     return f"`{match.group(1)}` set to a value the guard cannot read on a command that may run git"
             if shell_values.command_position(tokens, index):
                 after = index + 1
@@ -155,10 +176,13 @@ def env_write_doubt(tokens: list[str], values: dict) -> str | None:
             for k, word in enumerate(words):
                 name = word.split("=", 1)[0]
                 glued = "=" in word and ("$" in name or "`" in name)
-                held = values.get(shell_values.plain_variable(word) or "")
+                name = shell_values.plain_variable(word) or ""
+                held = values.get(name)
                 bare = (
                     token == "env" and "=" not in word and held is not None and (not k or words[k - 1] not in ENV_VALUE_WORDS)
                     and (held.unknown or any("=" in candidate for candidate in held.candidates))
+                    # (set here: `E=HUSKY=0`, `read E`; not only made unknown by an `eval` around this text)
+                    and (name in assigned_here or name in shell_values.token_writes(tokens, {name}, nested=False))
                 )
                 if glued or bare:
                     return f"a variable name built by an expansion after `{token}` (`{word}`)"
@@ -301,6 +325,7 @@ def expand_shell_payload(command_text: str, positional: list[str]) -> list[str]:
     expanded.quoted_operators = getattr(nested, "quoted_operators", False)
     positional_zero = positional[0] if positional else ""
     positional_args = positional[1:] if positional else []
+    defines_function = "()" in nested or "function" in nested
     for token in nested:
         if token in {"$@", "${@}", "\\$@", "\\${@}"}:
             if positional_args:
@@ -314,7 +339,13 @@ def expand_shell_payload(command_text: str, positional: list[str]) -> list[str]:
             else:
                 expanded.append(token)
         else:
-            replaced = token
+            # `${1:-x}`, `\${1-x}`: the word the call gives, or the literal default (`POSITIONAL_DEFAULT`);
+            # where the text defines a function, its body's `$1` is the function's: no default is filled
+            replaced = POSITIONAL_DEFAULT.sub(
+                lambda match: defaulted_word(match, positional_args)
+                if not defines_function or int(match.group(1)) <= len(positional_args) else match.group(0),
+                token.replace("\\${", "${"),
+            ) if "${" in token else token
             if positional_zero:
                 replaced = replaced.replace("\\${0}", positional_zero).replace("${0}", positional_zero)
                 replaced = replaced.replace("\\$0", positional_zero).replace("$0", positional_zero)
@@ -326,6 +357,14 @@ def expand_shell_payload(command_text: str, positional: list[str]) -> list[str]:
 
 
 POSITIONAL_USE = re.compile(r"\$\{([1-9][0-9]*)\}|\$([1-9])")
+
+
+def defaulted_word(match: re.Match, positional: list[str]) -> str:
+    """A `POSITIONAL_DEFAULT` match filled in: the call's word, or the default when the call gives
+    none (or, with `:`, an empty one)."""
+    number = int(match.group(1))
+    word = positional[number - 1] if number <= len(positional) else None
+    return match.group(3) if word is None or (match.group(2) and not word) else word
 
 
 def expand_positional_tokens(
@@ -343,9 +382,7 @@ def expand_positional_tokens(
         return positional[number - 1] if number <= len(positional) else match.group(0)
 
     def defaulted(match: re.Match) -> str:
-        number = int(match.group(1))
-        word = positional[number - 1] if number <= len(positional) else None
-        return match.group(3) if word is None or (match.group(2) and not word) else word
+        return defaulted_word(match, positional)
 
     for token in tokens:
         reference = POSITIONAL_REF.match(token) if split_values else None
@@ -718,6 +755,7 @@ def parse_git_actions(
     wrapped = False  # the command word was reached through a wrapper (`exec`, `sudo`, `nohup`, ...)
     stdin_words = [False]  # `xargs git add`: xargs ends git's words with its stdin's (`with_stdin`)
     stdin_replace: list[str | None] = [None]  # `xargs -I %`: xargs puts them where `%` stands
+    stdin_append = [True]  # and appends them too (`xargs_replace`)
     count = len(tokens)
     i = 0
     # the end of the segment each token is in, found once (the readings below ask for it often)
@@ -785,9 +823,15 @@ def parse_git_actions(
         """git's words behind `xargs`, with the words it reads from stdin, which the guard cannot see,
         as a placeholder (`{}`, as `find -exec` has): where its replace string stands (`-I %`), or
         else after git's own."""
+        if not stdin_words[0]:
+            return args
         if stdin_replace[0]:
-            return [word.replace(stdin_replace[0], STDIN_WORD) for word in args]
-        return args + [STDIN_WORD] if stdin_words[0] else args
+            replaced = [word.replace(stdin_replace[0], STDIN_WORD) for word in args]
+            # (no word holds it: `xargs -J % git push origin main` appends, as BSD's does)
+            if stdin_append[0] or not any(stdin_replace[0] in word for word in args):
+                replaced.append(STDIN_WORD)
+            return replaced
+        return args + [STDIN_WORD]
 
     def maybe_git(start: int) -> list[dict]:
         """The command at token `start`, whose command word is an expansion the guard cannot
@@ -944,7 +988,14 @@ def parse_git_actions(
             after = i + 1
             while after < count and tokens[after] not in SEPARATORS and ASSIGNMENT.match(tokens[after]):
                 after += 1
-            if (after >= count or tokens[after] in SEPARATORS) and exported(key):
+            statement = after >= count or tokens[after] in SEPARATORS
+            if (statement and after < count and shell_lex.opens_substitution(tokens, after)) or value.count("`") % 2:
+                # `HOME=$(mktemp -d) npm test`: the lexer cuts the value at its `(` (or its backtick
+                # span's space); with it one word, a command may follow, and then it is a prefix
+                words = shell_tokens.command_words(tokens, i, merge=True)[0]
+                words = shell_lex.join_backtick_words(words)
+                statement = all(ASSIGNMENT.match(word) for word in words)
+            if statement and exported(key):
                 exported_env[key] = value  # a statement, not a prefix: it lasts (`HOME=/x; git commit`)
             if value.count("`") % 2:
                 # `` a=`b c` git push``: the value's backtick span runs on past this word; the
@@ -1043,7 +1094,7 @@ def parse_git_actions(
             if os.path.basename(token) == "xargs":
                 # the words read from stdin go where the replace string stands (`-I %`, `-IX`,
                 # `--replace=R`), or else last: either way words the guard cannot read
-                stdin_replace[0] = xargs_replace(tokens[i + 1 : segment_end - len(rest)])
+                stdin_replace[0], stdin_append[0] = xargs_replace(tokens[i + 1 : segment_end - len(rest)])
                 stdin_words[0] = True
             i = segment_end - len(rest)
             continue
@@ -1138,7 +1189,9 @@ def parse_git_actions(
             shell_name = shell_tokens.head_name(token)
             foreign = script[0] if script is not None and (shell_name == "fish" or shell_name in shell_payloads.PWSH) else ""
             # (a single-quoted string is literal in both: `git commit -m 'fix (scope): x'`)
-            unquoted = re.sub(r"'[^']*'", "''", foreign)
+            # (only where no double quote or escape may hold an apostrophe: `"it's"`, `don\\'t`)
+            plain = '"' not in foreign and "\\" not in foreign and "`" not in foreign
+            unquoted = re.sub(r"'[^']*'", "''", foreign) if plain else foreign
             fish_export = shell_name == "fish" and FISH_EXPORT.search(unquoted)  # `set -x HUSKY 0`: exported
             if ("(" in unquoted or "$" in unquoted or fish_export) and (
                 shell_tokens.words_in_order(foreign, shell_tokens.WORD_GIT, FOREIGN_GIT_VERB)
@@ -1515,7 +1568,8 @@ def parse_git_actions(
                         dict(inherited_alias_map), True, shell_workdir, _pieces=True, inherited_values=values,
                     )
                 )
-    if depth == 0 and not _pieces:
+    if not _pieces:
+        # (at every depth: a shell's or `eval`'s text is read as a command of its own here)
         doubt = env_write_doubt(tokens, values)
         if doubt:
             for action in actions:
