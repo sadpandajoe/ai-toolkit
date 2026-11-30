@@ -10,8 +10,8 @@ command (a union, so last-write order, subshells, conditionals and prefix assign
 one: `P=push; P=status true; git $P` may be `push`), and `unknown` when it may also hold something
 else: a value that is not literal, an append, an array, a write the table does not read (an
 operand of a builtin that assigns, `token_writes`, a variable's value too: `read P`, `printf -v $V`,
-`unset P`, `declare -n`, `R=read; $R P`;
-`${P:=x}`, arithmetic that assigns, a `{P}` redirection), an assignment inside nested text, a
+`unset P`, `declare -n` (`declare -n R=P[0]` too), `R=read; $R P`;
+`${P:=x}`, `${!N:=x}` with `N=P`, arithmetic that assigns, a `{P}` redirection), an assignment inside nested text, a
 `source`, `.` or `eval` in command position, or any mention of `IFS`. `for NAME in words` gives the
 words. A name that is only a word of another command (`git tag "$tag"`) writes nothing.
 A name no top-level statement assigns before its use (`(G=ls); $G`, `G=ls true; $G`) is `bare`:
@@ -208,6 +208,8 @@ def token_writes(
                 targets = None if unknown else set(values)
             else:
                 targets = None
+            if targets is not None:
+                targets = {target.split("[", 1)[0] for target in targets}  # `declare -n R=F[0]`: F's element
             written |= set(names) if targets is None else targets & names
             if reference in names:
                 written.add(reference)
@@ -399,6 +401,13 @@ def assigned_values(tokens: list[str], text: str, inherited: dict | None = None)
             if text[end : end + 2] == ":=" or text[end : end + 1] == "=":
                 written.add(name)  # `${N:=x}`
             continue  # `${N}`, `${N:-x}`, `${N#x}`
+        if text[start - 3 : start] == "${!" and (text[end : end + 2] == ":=" or text[end : end + 1] == "="):
+            # `${!N:=x}`: the name N holds
+            if name in candidates and name not in unknown:
+                written |= candidates[name] & used
+            else:
+                written |= used
+            continue
         if (text[end : end + 1] == "=" or text[end : end + 2] == "+=") and (not before or before in ASSIGNMENT_START):
             text_assignments[name] = text_assignments.get(name, 0) + 1
     for name in used:
