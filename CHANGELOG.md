@@ -12,6 +12,145 @@
   references are cut, and script output is left to each script's header.
   The incidents, script commands, org-data keys, authorization, validation
   labels, row vocabulary and report formats stay.
+- A PR opens only for a tested tree. `scripts/verify.py -- <command>` runs
+  a check and records the tree it ran on; the git guard blocks `gh pr
+  create` until the newest run of each command on that exact tree passed.
+  `--partial` records related checks only, with what CI still runs, and the
+  PR's test plan states the level. It has no off switch: when nothing
+  meaningful can run, the user's agreement goes into a `--partial` record.
+  Review stays advisory. The session-start hook warns once when
+  `SKIP_PR_GATE` is still set from v0.3, since it lifts nothing.
+- The git guard fails closed where it used to guess. Each of these was
+  allowed before:
+  - from a checkout of main, `cd ~/repo && git push --force`,
+    `cd /nonexistent; git push --force`, `cd -P . && ...` and
+    `git push --force origin $BR`: a push, delete or commit whose
+    repository, branch or staged files the guard cannot read now blocks;
+  - `(cd ../feat); git push --force`, `false && cd ../feat; ...` and
+    `eval 'cd ../feat'; ...`: one directory model (`shell_dirs`) now
+    serves every rule. A subshell, `$(...)` or `<(...)` restores the
+    directory. A `cd` that may not have run leaves it unknown, which
+    blocks only the decisions that need it. Those are a `cd` after `||`,
+    after `&&` once its list ends, in a pipeline, after `&`, in an
+    if/while/for/case body, in an `eval` or a function, or in text with a
+    quoted operator;
+  - `gh pr -t view merge 12`, `gh pr $V 12`, `"$GH" pr ready 12`,
+    `gh pr revert 12`, `gh pr create -d=false`, `gh pr merge 12 --body -h`:
+    gh's verb and flags are now read the way gh 2.103.0 does
+    (`hooks/lib/gh_args.py`), and a flag that version lacks grants no
+    draft, help or undo;
+  - `gh api` calls that merge, ready or open a PR: merging and readying
+    now need `AITK_PR_READY=1`, and opening one this way, or a call the
+    guard cannot read, always blocks (other API writes and `curl` are not
+    modelled; branch protection is the boundary for those);
+  - `$'...'` quoting hid the rest of a command from the tokenizer, and a
+    crash allowed a command when quoting hid the git word.
+
+  `scripts/verify.py` records a check that ran and then exited 126 or 127
+  (`exit 127`, `exec ...`, an expansion or a `PATH=` prefix in the first
+  word). The record keeps the last 200 runs. The known limits, including
+  that GitHub's branch protection is the boundary for other API writes,
+  are in ARCHITECTURE.
+- The git guard's own git queries run nothing the checked command supplies.
+  Before, a `PATH=` prefix, or `core.fsmonitor` in the command's config, ran
+  a program while the guard was only evaluating the command. The queries now
+  run git from the hook's own PATH, with fsmonitor off and no index write, and
+  take only the variables that choose the repository. They wrote in other ways
+  too, main included:
+  - `git add --no-dry-run PROJECT.md` or `git add -e` made the guard's dry run
+    stage the file;
+  - a worktree `git diff` refreshed the index and ran `post-index-change`.
+  The dry run now takes only options that cannot write, a revision starting
+  with `-` is never passed, and worktrees are read with plumbing. Config they
+  cannot see (`HOME=`, `GIT_CONFIG_*`, `env -i`) makes a commit or push block.
+  Each of these was allowed before and now blocks or is read:
+  - text handed to a shell, read the same way by both walkers: `bash -c -x`,
+    env's option clusters (`env -iS 'cmd'`, `-uHOME`), fish's getopt
+    (`fish -c'cmd'`), pwsh's parameters by prefix and in any case (`-Com`,
+    `x pwsh -Command`, `-EncodedCommand`), `trap --`, `flock -c`, `su -c`;
+  - an assignment as bash hands it to git: a prefix on a shell, `eval` or a
+    function call (`HUSKY=0 sh -c 'git commit'`), `declare -x`, `set -a`,
+    and a plain `HOME=/x; git commit` (the session always exports `HOME`);
+    `HUSKY=0` on a merge, am, rebase, pull, cherry-pick or revert;
+  - variables, read by every value the command gives them
+    (`P=push; P=status true; git $P --force origin main`, `c='gh pr'; $c merge
+    12`), wherever they stand in a word (`F=force; git push --$F origin
+    main`), and a function's positional parameters by the call's words; as
+    the command word or git's subcommand, a variable that may still hold the
+    session's value is read as the session's too (`(G=ls); $G commit -n`,
+    `P=status true; git $P --force origin main`). A
+    subcommand the guard cannot read (`git $(echo push)`, `git "$@"`) blocks,
+    and so does a push word the guard cannot read: a substitution (`git push
+    origin main $(echo --force)`) other than the current branch's (glued to a
+    word too: `HEAD:$(git branch --show-current)`), a
+    placeholder (`... | xargs git push origin main`), or a value it cannot
+    follow (`G=$F`, an array, `read`, `printf -vF`, `declare -n F=X`; a
+    name that is only a word of another command is read by its value: `tag=v1;
+    git tag "$tag" && git push origin "$tag"`). A push word glued to an expansion is
+    read with it empty too (`git push origin main ${X}--force`). Pushing a tag
+    through a substitution now blocks: push it by name;
+  - a command with a quoted operator, read again by its pieces: each keeps
+    what the command's variables hold, one with an expansion is read as git's,
+    a `$(...)` is one word, and a command word that holds an expansion is
+    read as gh in the text (`git -c x=$(echo y) push --force origin main;
+    echo '|'`, `G=gh; $G -R $(echo o/r) pr merge 12; echo '|'`), and what a
+    substitution in command position prints and a shell fed a stdin script
+    are read (`$(printf 'gh pr ready 12'); echo '|'`);
+  - spellings one past what the eighth review's fixes read: a `git config`
+    option by a unique prefix or `-t` (`--unset-a`, `--fil`); pwsh's
+    `-Command` behind a switch (`-Interactive -Command`); any `xargs` replace
+    string, `parallel` and `fd -x` (`xargs -I % git push % origin main`);
+    `shift` and positional operator forms (`${1:-x}`, `${!#}`); a variable
+    set only to git behind `setsid` (`G=git; P=push; setsid $G $P --force
+    origin main`); `export HUSKY; HUSKY=0`, a hook or config variable set in a
+    body, `eval` text, by `read`, `printf -v`, `for` or an append, or with a
+    value or name the guard cannot read (`HUSKY=$(echo 0)`, `export $A=0`);
+    an expansion in a config key (`core.hooks${X}Path`); `X=eval; $X '...'`;
+    an alias the command writes and runs (`git config alias.ci 'commit -n' &&
+    git ci`); fish's and pwsh's own syntax with a push or commit (`fish -c
+    'git push --force origin (echo main)'`);
+  - brace words, expanded in bash's order (`git {push,origin} --force main`);
+  - an expansion that may be git (`$GIT`, `$(which git)`), read by git's own
+    rules, each `$(...)` one of its words (`$GIT commit -m $(cat msg) -n`,
+    `$GIT -c x=$(echo y) commit -n`, `$GIT push origin $(echo +main)`). A commit behind one (`$GIT commit -m x`, `svn --username "$U"
+    commit`) is no longer blocked outright: the one loosening. Behind a
+    command the guard does not know, an unquoted `$(which git)`, a
+    redirection after the expansion and a configured alias are read too
+    (`setsid $(which git) commit -n`, `setsid git ci`);
+  - a push to a placeholder another program fills, forced or not, since the
+    word may be `+main` (`find ... -exec git push origin {}`, `xargs -I{}`);
+  - what git changes on the way, from one table of neutral subcommands
+    (`git_effects`):
+    - the branch: `git branch -M main`, `git checkout main --`;
+    - the index: `git mv` to a state file, `git checkout other -- '*.md'`;
+    - commits made without `git commit`: `merge --continue`, `write-tree`;
+    - where a push with no refspec goes: `push.default=matching`;
+    - `core.hooksPath` and `commit.gpgSign` writes, `HUSKY=0`, `SKIP=`;
+    - what a patch mode or another program stages: `checkout -p other`,
+      `reset -p other`, `commit -p`, `commit --interactive`, `find -exec git
+      add {} +`, `... | xargs git add`;
+    - `git config` read by git's grammar, the newer subcommands too: `git
+      config core.hooksPath get` writes, `--remove-section core`,
+      `--rename-section branch.x branch.feature` and `include.path` block, and
+      `git config core.hooksPath`, a read, is no longer blocked;
+    - `pull --set-upstream` and `fetch --set-upstream` before a forced push.
+  - staged paths, now listed raw and from the top of the repository: a
+    staged `.ai-toolkit/café.md`, and a root `PROJECT.md` committed from a
+    subdirectory under `diff.relative=true`.
+- `rules/universal.md`: fix the behavior, not the test; attachment names and
+  private repositories are under the PII rule. The reviewer grades a
+  loosened, skipped or deleted test `[major]` unless the test was wrong.
+- `test-pr` names PR-bound evidence by the PR or a slug, never a ticket ID.
+- Codex: `install.sh` adds a marked hook-trust check to `AGENTS.md`, since
+  untrusted plugin hooks leave a session with no rules and no git guard;
+  `fix-ci` and `test-pr` say what to do when an agent's sandbox refuses the
+  network.
+- The PGM preflight is a script again (`extensions/pgm/skills/pgm/scripts/preflight.py`).
+- Tests hold the Codex agents' model and effort equal to `second-opinion.py`'s pins.
+- `second-opinion.py`'s deep Claude tier moves to `claude-fable-5-2`, and
+  `show-cost.py` prices it.
+- `superset-local` keeps three worktree failure modes: Node version, a stale
+  `.env.local`, a leaked venv.
 
 ## 0.4.0 — 2026-11-06
 
