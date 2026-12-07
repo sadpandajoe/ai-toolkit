@@ -14,6 +14,7 @@ quoting (`expand_ansi_c`); one that never closes does not tokenize.
 from __future__ import annotations
 
 import os
+import functools
 import re
 import shlex
 from typing import Iterator
@@ -583,6 +584,122 @@ def opens_substitution(tokens: list[str], index: int) -> bool:
 
 def substitution_word(last: str) -> str:
     return last[:-1] + SUBSTITUTION_WORD if last.endswith("$") else SUBSTITUTION_WORD
+
+
+def word_end(text: str, index: int) -> int:
+    """The index just past the shell word that starts at `index`: quotes, `$(...)`, `${...}`,
+    backticks and escapes are part of it, and so is text glued after a `)` (`$(pwd)/.home`)."""
+    count = len(text)
+    while index < count:
+        char = text[index]
+        if char == "\\":
+            index += 2
+        elif char == "'":
+            close = text.find("'", index + 1)
+            index = count if close < 0 else close + 1
+        elif char == '"':
+            index = _double_quote_end(text, index + 1)
+        elif char == "`":
+            index = _backtick_end(text, index + 1)
+        elif char == "$" and text[index + 1 : index + 2] in {"(", "{"}:
+            index = _group_end(text, index + 1)
+        elif char in " \t\n;&|<>()":
+            return index
+        else:
+            index += 1
+    return count
+
+
+def _backtick_end(text: str, index: int) -> int:
+    while index < len(text):
+        if text[index] == "\\":
+            index += 2
+        elif text[index] == "`":
+            return index + 1
+        else:
+            index += 1
+    return len(text)
+
+
+def _double_quote_end(text: str, index: int) -> int:
+    while index < len(text):
+        char = text[index]
+        if char == "\\":
+            index += 2
+        elif char == '"':
+            return index + 1
+        elif char == "`":
+            index = _backtick_end(text, index + 1)
+        elif char == "$" and text[index + 1 : index + 2] in {"(", "{"}:
+            index = _group_end(text, index + 1)
+        else:
+            index += 1
+    return len(text)
+
+
+def _group_end(text: str, index: int) -> int:
+    """Past the `)` or `}` that closes the `(` or `{` at `index`, quotes inside skipped."""
+    opener = text[index]
+    closer = ")" if opener == "(" else "}"
+    depth, index = 1, index + 1
+    while index < len(text) and depth:
+        char = text[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == "'" and opener == "(":
+            close = text.find("'", index + 1)
+            index = len(text) if close < 0 else close + 1
+            continue
+        if char == '"':
+            index = _double_quote_end(text, index + 1)
+            continue
+        if char == "`":
+            index = _backtick_end(text, index + 1)
+            continue
+        depth += (char == opener) - (char == closer)
+        index += 1
+    return index
+
+
+ASSIGNMENT_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^]]*\])?\+?=")
+REDIRECTION_START = re.compile(r"[0-9]*(?:&>>?|<<<|<<-?|<>|>>?\|?|<|>&|<&)|\{[A-Za-z_][A-Za-z0-9_]*\}(?=[<>])")
+
+
+@functools.lru_cache(maxsize=256)
+def assignment_readings(text: str, name: str) -> tuple[bool, ...]:
+    """For each `NAME=` that starts a word of `text`, whether a command word follows the assignment:
+    its value read to its real end (`word_end`: `HOME=$(pwd)/.home` is one word), then past
+    redirections and other assignments. True: a prefix (`HOME=$(mktemp -d) npm test`); False: a
+    statement, which lasts (`HOME=$(pwd)/.home; git commit`, `HOME=/x >/dev/null; git commit`).
+    The lexer's tokens keep no spaces, so a substitution's glued text is read here. An occurrence
+    inside quotes is read too: the caller takes a statement if any reading is one."""
+    readings: list[bool] = []
+    for match in re.finditer(rf"(?:^|(?<=[\s;&|(){{}}!`]))" + re.escape(name) + r"(?:\[[^]]*\])?\+?=", text):
+        index = word_end(text, match.end())
+        count = len(text)
+        prefix = False
+        while True:
+            while index < count and text[index] in " \t":
+                index += 1
+            if index >= count or text[index] in "\n;|)":
+                break
+            if text[index] == "&" and text[index + 1 : index + 2] != ">":
+                break  # `&`, `&&`
+            redirection = REDIRECTION_START.match(text, index)
+            if redirection and redirection.end() > index:
+                index = redirection.end()
+                while index < count and text[index] in " \t":
+                    index += 1
+                index = word_end(text, index)  # its target
+                continue
+            if ASSIGNMENT_WORD.match(text, index):
+                index = word_end(text, index)
+                continue
+            prefix = True
+            break
+        readings.append(prefix)
+    return tuple(readings)
 
 
 def join_backtick_words(words: list[str]) -> list[str]:

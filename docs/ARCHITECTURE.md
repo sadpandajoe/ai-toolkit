@@ -122,8 +122,10 @@ checks nothing is visible in the record. Its known limits:
   the guard cannot parse is searched for `gh`, `pr`, then `ready`, `merge`,
   `create`, `new` or `revert` in order over the whole text as well as piece by
   piece. A function wrapper (`g() { gh "$@"; }; g pr merge 12`), a name from
-  the session environment behind an unknown wrapper (`setsid "$GH" pr merge
-  12`), `gh` aliases and extensions and connector tools open a PR unseen. A
+  the session environment or one the command sets to what the guard cannot
+  read behind an unknown wrapper (`setsid "$GH" pr merge 12`, `X=$(echo gh);
+  setsid $X pr merge 12`), `gh` aliases and extensions and connector tools
+  open a PR unseen. A
   variable the command sets is read by its values, so `g=gh; setsid $g pr
   merge 12` and `c='gh pr'; $c merge 12` block;
 - `gh api` PR create, merge and ready are gated: a PUT to `pulls/<n>/merge` (also
@@ -237,9 +239,15 @@ checks nothing is visible in the record. Its known limits:
   read wherever it stands in a word (`F=force; git push --$F origin main`), a
   function's positional parameters by the call's words (`f() { git push $1
   origin main; }; f --force`, in a shell's text too; a literal default is
-  the call's word or the default, `${1:-feature}`, though not in a function
-  defined inside a shell's text; after `shift`, in another operator form such
-  as `${@:2}`, or behind `${!#}` they are unread), and, in a push, a value with a space split too
+  the call's word or the default, `${1:-feature}`; in a shell's text, a
+  function's body has its call's words and the text outside it the shell's,
+  left out where `set --`, `shift` or a command word that may be one
+  (`s=shift; $s`, `$(echo shift)`; not a name only the session environment
+  sets) moves `$1`; where the text defines a
+  function, moves `$1` or holds another shell's text, it is also read with
+  the shell's words put in everywhere, as main reads it, with no default
+  filled in a body or after a move; after `shift`, in another operator form such as `${@:2}`, or
+  behind `${!#}` they are unread), and, in a push, a value with a space split too
   (`F="origin +main"; git push $F`) and a word whose expansions are empty or
   take their default as each option or refspec it may then be (`git push
   origin main ${X}--force`, `--for${X}ce`). A push word the guard cannot read
@@ -249,14 +257,15 @@ checks nothing is visible in the record. Its known limits:
   too, `HEAD:$(git branch --show-current)`, or a variable set only to one), a
   placeholder another program fills in (`find -exec`'s `{}`; behind `xargs`
   a word that holds its replace string, the last `-I`, `-J`, `-i` or
-  `--replace` given, `xargs -I % git push % origin main`, and words appended
+  `--replace` given (for BSD's `-J`, only a word that is the string), `xargs
+  -I % git push % origin main`, and words appended
   after git's when it has none, when no word holds it, or with `-n`, `-L` or
   `-s` beside it; behind `parallel` or `fd -x` words appended), and a variable the command sets in a
   way the guard cannot follow (`G=$F`, an array, `read`, `${F,,}`, `${!F}`,
   `$@` after `set`). So a tag pushed through a substitution (`git push origin
   "v$(cat VERSION)"`) and an unforced push to a placeholder (`xargs -I{} git
   push origin {}`) block, accepted over-blocks: push it by name. Not seen: a
-  whole option word from the session environment (`git push origin main $F`,
+  whole option or refspec word from the session environment (`git push origin main $F`, `git push origin "$X"`,
   `git merge $V x`, `git -c "$K" commit`), the unreadable words of a push guessed twice (above), and a variable
   set for later commands through a file the shell sources at start;
 - brace words are expanded in bash's order, sequences included, for the whole
@@ -313,8 +322,9 @@ checks nothing is visible in the record. Its known limits:
   `(`, `$` or fish's exporting `set` that pushes, commits or runs a gated `gh
   pr` blocks (`fish -c 'git push --force origin (echo main)'`, `pwsh -c
   "git push --force origin ('ma'+'in')"`); a single-quoted string is literal
-  in both and is left out, where the text has no double quote, backslash or
-  backtick that could hold an apostrophe (`git commit -m 'fix (scope): x'`);
+  in both and is left out, where the text has no double quote, backslash,
+  backtick or comment (`# don't`, `<# ... #>`) that could hold an apostrophe
+  (`git commit -m 'fix (scope): x'`);
 - what git changes on the way to a later push or commit is read from one table
   of what is neutral (`git_effects`, with git 2.39's options in `git_options`):
   each subcommand's effect on the branch, the index, where a push with no
@@ -357,7 +367,9 @@ checks nothing is visible in the record. Its known limits:
   `push.*`, `remote.pushDefault`, `branch.*.merge|remote|pushRemote`, dotted
   remote names too, or a renamed or removed `remote.*` or `branch.*` section)
   earlier in the command. `git send-pack` is read like a
-  push, `--prune` with a glob refspec like a delete. Not modelled: a plain,
+  push, `--prune` with a glob refspec like a delete, and a destination with
+  a glob character that may match main/master as main (`+mai?`, which the
+  shell expands to `+main` beside a file of that name). Not modelled: a plain,
   unforced push to main (`gh pr checkout 12 && git push origin HEAD:main`),
   which GitHub's branch protection refuses, and programs that run git
   themselves (`./switch.sh && git push -f origin HEAD`);
@@ -387,17 +399,25 @@ checks nothing is visible in the record. Its known limits:
   `typeset -x` and `set -a` export it (before its value too: `export HUSKY;
   HUSKY=0`; and in a shell started with `-a`), and a plain assignment of a
   name the session always exports (`HOME` and the other variables above)
-  holds for every later command (`HOME=/x; git commit`); `HUSKY=0; git commit`
+  holds for every later command (`HOME=/x; git commit`, with a redirection
+  too: `HOME=/x >/dev/null; git commit`; whether an assignment is a prefix or
+  a statement is read from the command's text, a value's glued text with it:
+  `HOME=$(pwd)/.home; git commit`); `HUSKY=0; git commit`
   does not reach git. A hook-skip value the guard cannot read
   (`HUSKY=$(echo 0)`) counts as a skip, and a commit or push in a command that
   sets one of these variables where the guard cannot follow it to git blocks,
   wherever in the command it is set: by a builtin (`read`, `printf -v`), `for`,
   an append, a value it cannot read on a command that may run git (one that
-  names git, holds an expansion, or is a shell, `eval`, a wrapper or a
-  function the command defines; not `HOME=$(mktemp -d) npm test`), in a
+  names git or holds an expansion, or, past `env`, `timeout` and the like, a
+  shell reading `-c` text or stdin, `eval`, `trap`, `source`, or a function the
+  command defines, `f() {` or `function f {`, whose body may; not
+  `HOME=$(mktemp -d) npm test`, `env CI=1 npm test`, `bash scripts/test.sh`,
+  `bash -c 'npm test'` or `t` with `t() { npm test; }`, at any depth: `if
+  HOME=$(mktemp -d) npm test; then ...`), in a
   function body, group or branch, in `eval` or `trap` text, as a name an expansion builds
   (`export $A=0`, `env HUSKY${X}=0`), or behind `env` as a variable the
-  command sets to an assignment (`E=HUSKY=0; env $E git commit`). An alias the
+  command sets to an assignment, by a default too (`E=HUSKY=0; env $E git
+  commit`, `: ${E:=HUSKY=0}; env $E git commit`). An alias the
   command writes with `git config` and then runs is expanded (`git config
   alias.ci 'commit -n' && git ci`); one it unsets or cannot read blocks. A repository's own filter drivers still run in the guard's `git add
   --dry-run`, as in the add itself;
@@ -438,18 +458,26 @@ checks nothing is visible in the record. Its known limits:
     origin main`);
   - git through a second variable or a value with more words (`H=$G`,
     `G='git -c x=y'`, `${G}t`), and `X=eval; Y=$X; $Y`, `X=ev; ${X}al`;
-  - a hook or config variable set inside `bash -c` text or through a
-    command or name an expansion holds (`N=HUSKY; export $N`, `command export
-    $A=0`, `/usr/bin/env $E`, `X=export; $X HUSKY=0`), allexport turned on
+  - a lookup with a redirection after it as a shell text's first word
+    (`bash -c '$(which git) 2>/dev/null commit -n -m x'`);
+  - a hook or config variable set outside a shell's text and used inside
+    it (`E=HUSKY=0; bash -c "env $E git commit"`), or through a command or
+    name an expansion holds (`N=HUSKY; export $N`, `/usr/bin/env $E`,
+    `X=export; $X HUSKY=0`; one set inside a shell's text is read there, as
+    `command export $A=0` is), allexport turned on
     another way (`set -eo allexport`, `bash -c -a`, `SHELLOPTS=allexport`), and
     arithmetic or default writes (`((HUSKY--))`, `${HUSKY:=0}`); the doubt
     rule applies to every commit or push in the command, before the write too;
+  - a prefix on a special builtin, which POSIX `sh` keeps after it (`sh -c
+    'HOME=/tmp/h :; git commit -m x'`; bash outside POSIX mode and zsh do not);
   - an empty expansion glued to a word that is no push word or config key
     (`git merge ${X}--no-verify x`, `git pull ${X}--no-verify`, `git am
     ${X}-n`, `git -c${X} core.hooksPath=...`), and a key built by a
     substitution (`core.hooks$(echo P)ath`);
   - an alias the command writes and then runs behind a wrapper (`setsid git
-    ci`) or writes into a config file directly;
+    ci`), runs before it writes it in a loop's next pass (`for i in 1 2; do
+    git ci -m x; git config alias.ci 'commit -n'; done`), or writes into a
+    config file directly;
   - fish's and pwsh's grammar beyond `(`, `$` and fish's exporting `set`
     (escapes, `set --global --export`, `iex`, `Start-Process`, `origin,main`,
     an en dash for `-`), and pwsh fed its command on stdin (`... | pwsh`);

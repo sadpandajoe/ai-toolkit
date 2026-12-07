@@ -4179,6 +4179,123 @@ class GitGuardHookTests(unittest.TestCase):
             )
         )
 
+    def test_the_twelfth_reviews_findings_hold(self) -> None:
+        # what a prefix and a statement are, read from the text; a shell's `$1` where its text rebinds it;
+        # a write the command's own variables name; `wait` and `getopts` operands; `-J`; comments
+        self.verdicts(
+            (
+                ('HOME=$(pwd)/.home; git commit -m x', 2),
+                ('GIT_CONFIG_GLOBAL=$(pwd)/ci.gitconfig; git push origin feature', 2),
+                ('HOME=$(mktemp -d)/x && git commit -m x', 2),
+                ('HOME=/tmp/h >/dev/null; git commit -m x', 2),
+                ("bash -c 'HOME=$(pwd)/.home; git commit -m x'", 2),
+                ('(HOME=$(mktemp -d); git commit -m x)', 2),
+                ('if HOME=$(mktemp -d) git commit -m x; then echo ok; fi', 2),
+                ('if true; then HOME=$(mktemp -d); fi; git commit -m x', 2),
+                ('HOME=$(pwd)/.home npm test && git commit -m x', 0),
+                ('HOME=$(mktemp -d) npm test && git commit -m x', 0),
+                ('if HOME=$(mktemp -d) npm test; then git commit -m x; fi', 0),
+                ('out=$(HOME=$(mktemp -d) npm test 2>&1); git commit -m x', 0),
+                ('(HOME=$(mktemp -d) npm test) && git commit -m x', 0),
+                ('for i in 1 2; do HOME=$(mktemp -d) npm test; done; git commit -m x', 0),
+                ("bash -c 'f() { git push origin ${1:-+main}; }; f' _ feature", 2),
+                ("bash -c 'set -- --force; git push origin main ${1:-x}'", 2),
+                ('bash -c "bash -c \'git push origin \\${1:-+main}\'" _ feature', 2),
+                ("bash -c 'set -- +main; git push origin $1' _ feature", 2),
+                ('bash -c \'git push origin "${1:-feature}"\' _ feature', 0),
+                ("bash -c 'f() { git push origin ${1:-feature}; }; f'", 0),
+                ("bash -c 'set -euo pipefail; git push origin ${1:-feature}'", 0),
+                ('F=x; N=F; R=$(echo read); $R $N <<< --force; git push origin main $F', 2),
+                ('F=x; N=F; read R <<< read; $R $N <<< --force; git push origin main $F', 2),
+                ('F=x; N=F=--force; declare $N; git push origin main $F', 2),
+                ('F=x; N=F=--force; export $N; git push origin main $F', 2),
+                ('F=x; N=F; O=-v; printf $O $N %s --force; git push origin main $F', 2),
+                ('F=x; N=F; O=-v$N; printf $O %s --force; git push origin main $F', 2),
+                ('F=x; N="F"; W="read $N"; $W <<< --force; git push origin main $F', 2),
+                ('F=x; R="command -p read"; $R F <<< --force; git push origin main $F', 2),
+                ('F=x; N=F; wait -p $N -n; git push origin main $F', 2),
+                ('N=HUSKY=0; declare -x $N; git commit -m x', 2),
+                ('BR=feature; PY=${PYTHON:-python3}; $PY -m pytest "$T"; git push origin $BR', 0),
+                ('branch=$(git branch --show-current); npm run build & pid=$!; npm test; wait $pid && git push -u origin "$branch"', 0),
+                ('BR=$(git branch --show-current); npm test & wait $!; git push origin "$BR"', 0),
+                ('BR=feature; getopts "ab:" opt "$@"; git push origin $BR', 0),
+                ('BR=feature; export $(cat .env | xargs); git push origin $BR', 0),
+                ('tag=v1.2.3; git tag "$tag" && git push origin "$tag"', 0),
+                (': ${E:=HUSKY=0}; env $E git commit -m x', 2),
+                ('function f { git commit -m x; }; HUSKY=$(echo 0) f', 2),
+                ('env $E git commit -m x', 0),
+                ('fish -c "echo a # don\'t\ngit push origin (echo +main) # can\'t"', 2),
+                ('pwsh -c "<# it\'s #> git push origin (echo +main) <# it\'s #>"', 2),
+                ('fish -c "git commit -m \'fix #123 (x)\'"', 0),
+                ("echo --no-verify | xargs -J % git commit -m 'fix 100%'", 2),
+                ('echo --no-verify | xargs -J % git commit -m %', 0),
+                ("git log --format=%s -1 | xargs -I{} git commit --amend -m '{} (amended)'", 0),
+            )
+        )
+
+    def test_the_thirteenth_rounds_mutants_hold(self) -> None:
+        # a shell's text that rebinds `$1` or holds another shell's text, read with its words and
+        # without; xargs' stdin behind `env`; a prefix on a command that runs no git; `${!N:=x}` after `read`
+        self.verdicts(
+            (
+                ('bash -c \'f() { git push origin "$1"; }; f "$1"\' _ +main', 2),
+                ('bash -c \'function f { git push origin "$1"; }; f "$1"\' _ +main', 2),
+                ("bash -c 'f() { git push origin main ${1:-x}; }; f \"$@\"' _ --force", 2),
+                ("bash -c 'bash -c '\\''git push origin \"$1\"'\\'' _ +main' _ feature", 2),
+                ("bash -c 'bash -c '\\''f() { git push origin main ${1:-x}; }; f \"$1\"'\\'' _ --force' _ feature", 2),
+                ("bash -c 'f() { git push origin ${1:-feature}; }; f' _ +main", 0),
+                ("bash -c 'git commit -m \"fix $1\"' _ x", 0),
+                ("bash -c 'set -euo pipefail; git push origin \"$1\"' _ feature", 0),
+                ('xargs -I X env git push X origin main <<< --force', 2),
+                ('echo --force | xargs -I X env git push X origin main', 2),
+                ('echo --force | xargs env git push origin main', 2),
+                ('git ls-files -z | xargs -0 env git add', 0),
+                ('HOME=$(mktemp -d) env CI=1 npm test && git commit -m x', 0),
+                ('HOME=$(mktemp -d) bash scripts/test.sh && git commit -m x', 0),
+                ("HOME=$(mktemp -d) bash -c 'npm test' && git commit -m x", 0),
+                ('HOME=$(mktemp -d) timeout 120 npm test && git commit -m x', 0),
+                ('t() { npm test; }; HOME=$(mktemp -d) t && git commit -m x', 0),
+                ('HOME=$(mktemp -d) env git commit -m x', 2),
+                ("HOME=$(mktemp -d) env -S 'git commit -m x'", 2),
+                ("HUSKY=$(echo 0) bash -c 'g\"\"it commit -m x'", 2),
+                ('echo "git commit -m x" | HOME=$(mktemp -d) sh', 2),
+                ('function t { git commit -m x; }; HOME=$(mktemp -d) t', 2),
+                ('t() { u; }; u() { git commit -m x; }; HOME=$(mktemp -d) t', 2),
+                ('read N <<< F; : ${!N:=--force}; git push origin main $F', 2),
+                ('F=; read -r N < name.txt; : ${!N:=--force}; git push origin main $F', 2),
+                ('F=x; read -r N < name.txt; : ${!N:=--force}; git push origin main $F', 0),
+                ('BR=feature; : ${!X:=y}; git push origin $BR', 0),
+                ('X=BR; if [ -n "$Y" ]; then BR=feature; fi; : ${!X:=+main}; git push origin $BR', 2),
+                # a function's body has its call's words; the text outside it, the shell's
+                ('f() { git add "$1"; git commit -m x; }; f README.md', 0),
+                ('f() { git add "$1"; git commit -m x; }; f PLAN.md', 2),
+                ('f() { set -- --force; git push origin main $1; }; f x', 2),
+                ('bash -c \'f() { git add "$1" && git commit -m "add $1"; }; f "$1"\' _ README.md', 0),
+                ("bash -c 'f() { git ci -m x; git config alias.ci '\\''commit -n'\\''; }; f' _ feature", 0),
+                ("bash -c 'f() { git push origin $1; }; f +main' _ feature", 2),
+                ("bash -c 'f() { :; }; git push origin ${1:-feature}' _ +main", 2),
+                # a command word that may be `shift` or `set --`; a destination the shell may glob to main
+                ("sh -c 'set -- feature; f() { s=shift; $s; git push $1 origin main; }; f x --force'", 2),
+                ('f() { s=shift; $s; git push $1 origin main; }; f x --force', 2),
+                ('S=shift; f() { $S; git push $1 origin main; }; f x --force', 2),
+                ("f() { s='set -- --force'; $s; git push $1 origin main; }; f x", 2),
+                ("sh -c 's=shift; $s; git push $1 origin main' _ x --force", 2),
+                ('f() { `echo shift`; git push $1 origin main; }; f x --force', 2),
+                ('X=shi; f() { s${X}ft; git push $1 origin main; }; f x --force', 2),
+                ('G=git; f() { $G push origin "$1"; }; f feature', 0),
+                ('deploy() { "$(dirname "$0")/build.sh"; git push origin "$1"; }; deploy feature', 0),
+                ("bash -c '$(which git) push origin \"$1\"' _ feature", 0),
+                ('run() { echo "+ $*"; "$@"; }; run git push origin feature', 0),
+                ('f() { $GIT push origin "$1"; }; f feature', 0),
+                ("sh -c 'set -- feature; f() { git push origin \"$1\"; }; f +mai?'", 2),
+                ("sh -c 'set -- feature; f() { git push origin ${1:-+mai[n]}; }; f'", 2),
+                ('git push origin +mai?', 2),
+                ('git push origin :refs/heads/ma[a-z]n', 2),
+                ("git push --force origin 'release-?'", 0),
+                ('git push origin HEAD:refs/heads/feat?', 0),
+            )
+        )
+
     def test_a_piece_read_again_keeps_the_current_branch_substitution(self) -> None:
         # a quoted operator makes the guard read each piece again: the current branch's
         # substitution is still the current branch there

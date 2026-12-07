@@ -54,6 +54,21 @@ class Value:
     bare: bool = False  # may still hold the environment's value where it is used (`certain_names`)
 
 
+def defined_functions(tokens: list[str]) -> set[str]:
+    """The functions the command defines: `f() { ... }`, `function f { ... }`, `function f() ...`."""
+    found = {tokens[k] for k in range(len(tokens) - 1) if tokens[k + 1] == "()"}
+    found |= {tokens[k + 1] for k in range(len(tokens) - 1) if tokens[k] == "function"}
+    return found
+
+
+DEFAULT_WRITE = re.compile(rf"\$\{{({NAME}):?=")  # `${E:=x}`, `${E=x}`: assigns E when unset
+
+
+def default_writes(text: str) -> set[str]:
+    """The names a default assigns (`DEFAULT_WRITE`)."""
+    return set(DEFAULT_WRITE.findall(text))
+
+
 def plain_variable(word: str) -> str | None:
     """N for a word that is exactly `$N` or `${N}`, else None."""
     match = PLAIN_VARIABLE.match(word)
@@ -102,6 +117,7 @@ NAMEREF_HEADS = {"declare", "typeset", "local"}
 ARITHMETIC = re.compile(r"\(\((.*?)\)\)", re.S)
 ARITHMETIC_WRITE = re.compile(r"(?<![=!<>])=(?!=)|\+\+|--|[-+*/%&|^]=|<<=|>>=")
 DECLARING_WRITERS = {"declare", "typeset", "local", "readonly"}  # their `NAME=value` writes NAME
+EXPORTING = {"export", "readonly"}  # they keep a value; only an operand that comes out as `NAME=x` writes
 WRAPPING_BUILTINS = {"builtin", "command"}
 VALUE_WORDS_LIMIT = 32
 READ_VALUE_OPTIONS = {"-d", "-p", "-t", "-u", "-n", "-N", "-i"}  # `read`'s options that take a value
@@ -130,6 +146,24 @@ def token_writes(
     writer: str | None = None
     nameref = False
     operands = 0
+    raw: dict[str, set[str]] = {}  # each name's values as the command writes them (`W="read $N"`)
+    for token in tokens:
+        assignment = ASSIGNMENT.match(token)
+        if assignment and not assignment.group(2):
+            raw.setdefault(assignment.group(1), set()).add(assignment.group(3))
+
+    def raw_values(word: str) -> set[str]:
+        """What a plain variable the command sets may hold, as written, when the table cannot
+        read it (`O=-v$N`: `-v$N`)."""
+        return raw.get(plain_variable(word) or "", set()) if raw else set()
+
+    def program(words: list[str]) -> list[str]:
+        """The words past `builtin` and `command` and their options (`command -p read`)."""
+        while words and words[0] in WRAPPING_BUILTINS:
+            words = words[1:]
+            while words and words[0].startswith("-"):
+                words = words[1:]
+        return words
 
     def resolve(word: str) -> tuple[set[str] | None, bool]:
         """(the literal words `word` may come out as, or None when the guard cannot read it;
@@ -144,7 +178,7 @@ def token_writes(
                 return None, False  # `${!N}`, `${#N}`, an operator form
             name = match.group(2) or match.group(4)
             if name not in held:
-                return None, True
+                return None, name not in written  # (written earlier in this scan: `read R; $R N`)
             values, unknown = held[name]
             if unknown or not values:
                 return None, False
@@ -181,16 +215,14 @@ def token_writes(
         if token in REDIRECTIONS or previous in REDIRECTIONS:
             continue  # `read -r v < "$FILE"`: a redirection and its target
         if writer is None:
-            if token in WRITING_HEADS:
+            if token in WRITING_HEADS or token in EXPORTING:
                 writer = token
             elif ("$" in token or "`" in token) and not ASSIGNMENT.match(token):
                 values, session = resolve(token)
                 if values is None and not session:
                     writer = "?"  # a command word the command sets to what the guard cannot read
-                for value in values or ():
-                    words = value.split()
-                    while words and words[0] in WRAPPING_BUILTINS:
-                        words = words[1:]  # `R="builtin read"`
+                for value in (values if values is not None else raw_values(token)):
+                    words = program(value.split())  # `R="builtin read"`, `R="command -p read"`
                     if words and words[0] in WRITING_HEADS:
                         writer = words[0]  # `R=read; $R N`
                         written |= token_writes(words, names, depth + 1, held=held)  # `R="read N"; $R`
@@ -216,9 +248,9 @@ def token_writes(
             continue
         if nameref:
             continue  # an option of the declaration
-        if assignment and writer in DECLARING_WRITERS:
+        if assignment and writer in DECLARING_WRITERS | EXPORTING:
             continue  # `local msg=$1`, `declare G=git`: the assignment scan reads the value; `$1` is no name
-        if writer in DECLARING_WRITERS and "=" in token and ("$" in token.split("=", 1)[0] or "`" in token.split("=", 1)[0]):
+        if writer in DECLARING_WRITERS | EXPORTING and "=" in token and ("$" in token.split("=", 1)[0] or "`" in token.split("=", 1)[0]):
             # `declare $N=--force`: the name an expansion builds
             built = resolve(token.split("=", 1)[0])[0]
             written |= set(names) if built is None else built & names
@@ -226,27 +258,48 @@ def token_writes(
         if writer == "let":
             written |= {name for name in IDENTIFIER.findall(token) if name in names}
             continue
+        if writer in EXPORTING:
+            if ("$" in token or "`" in token) and not token.startswith("-"):
+                values = resolve(token)[0] or set()  # `N=F=--force; export $N`
+                written |= {value.split("=", 1)[0] for value in values if "=" in value} & names
+            continue
         if not token.startswith("-"):
             operands += 1
-            if writer == "getopts" and operands == 1:
-                continue  # its option string
+            if writer == "getopts" and operands != 2:
+                continue  # its option string, and the words it parses: only its second word is a name
+            if writer == "wait" and previous != "-p":
+                continue  # a process id or job; only `wait -p NAME` names a variable
         if "$" in token or "`" in token:
             if writer == "?":
-                continue  # (only a literal name: the builtin is not known)
-            word, slot = token, (writer != "printf" or previous == "-v") and not (
+                # the builtin is not known: a name the command's own variables hold (`R=$(echo
+                # read); $R $N`), not a session variable or what the guard cannot read (`"$T"`)
+                values, _session = resolve(token)
+                written |= {value.split("[", 1)[0] for value in values or ()} & names
+                continue
+            previous_values = resolve(previous)[0] if writer == "printf" and ("$" in previous or "`" in previous) else None
+            word, slot = token, (writer != "printf" or previous == "-v" or "-v" in (previous_values or ())) and not (
                 writer == "read" and previous in READ_VALUE_OPTIONS
             )
             glued = re.match(r"-([A-Za-z]+)(.*)$", token)
             if glued:
-                # `printf -v$N`, `read -a$N`: the value glued to an option
+                # `printf -v$N`, `read -a$N`, `wait -p$N`: the value glued to an option
                 word = glued.group(2)
-                slot = (writer == "printf" and glued.group(1).endswith("v")) or (writer == "read" and glued.group(1).endswith("a"))
+                slot = (
+                    (writer == "printf" and glued.group(1).endswith("v"))
+                    or (writer == "read" and glued.group(1).endswith("a"))
+                    or (writer == "wait" and glued.group(1).endswith("p"))
+                )
                 if not slot:
                     continue
             values, _session = resolve(word)
             if values is None:
                 if slot:
                     written |= set(names)
+                else:
+                    for value in raw_values(word):
+                        words = value.split()
+                        if len(words) > 1 or words[:1] and words[0].startswith("-"):
+                            written |= token_writes([writer] + words, names, depth + 1, held=held)  # `O=-v$N`
                 continue
             for value in values:
                 words = value.split()
@@ -255,7 +308,8 @@ def token_writes(
                     if slot or any(part.startswith("-") for part in words):
                         written |= token_writes([writer] + words, names, depth + 1, held=held)
                 elif slot:
-                    written |= set(words) & names
+                    # `declare $N` with `N=F=--force`: the name before its `=`
+                    written |= {word.split("=", 1)[0].split("[", 1)[0] for word in words} & names
             continue
         word = token.split("[", 1)[0]  # `unset 'a[0]'`, `read -a N`
         if word in names:
@@ -389,11 +443,24 @@ def assigned_values(tokens: list[str], text: str, inherited: dict | None = None)
     for match in ARITHMETIC.finditer(text):
         if ARITHMETIC_WRITE.search(match.group(1)):
             written |= {name for name in IDENTIFIER.findall(match.group(1)) if name in used}  # `((N=1))`
+    certain: set[str] | None = None  # (`certain_names`, read once where needed)
     for match in IDENTIFIER.finditer(text):  # one pass over every name in the text
         name = match.group(0)
+        start, end = match.span()
+        if text[start - 3 : start] == "${!" and (text[end : end + 2] == ":=" or text[end : end + 1] == "="):
+            # `${!N:=x}`: the name N holds (N set by `read` too, which no use names); not one a
+            # top-level statement sets only to words that are not empty, which `:=` leaves
+            # (`B=feature; : ${!N:=x}`; in a branch it may be unset: `if c; then B=feature; fi`)
+            targets = candidates[name] & used if name in candidates and name not in unknown else used
+            if certain is None:
+                certain = certain_names(tokens)
+            written |= {
+                target for target in targets
+                if target not in certain or target in unknown or not all(candidates.get(target, {""}))
+            }
+            continue
         if name not in used:
             continue
-        start, end = match.span()
         before = text[start - 1] if start else ""
         if before == "$":
             continue  # `$N`
@@ -401,13 +468,6 @@ def assigned_values(tokens: list[str], text: str, inherited: dict | None = None)
             if text[end : end + 2] == ":=" or text[end : end + 1] == "=":
                 written.add(name)  # `${N:=x}`
             continue  # `${N}`, `${N:-x}`, `${N#x}`
-        if text[start - 3 : start] == "${!" and (text[end : end + 2] == ":=" or text[end : end + 1] == "="):
-            # `${!N:=x}`: the name N holds
-            if name in candidates and name not in unknown:
-                written |= candidates[name] & used
-            else:
-                written |= used
-            continue
         if (text[end : end + 1] == "=" or text[end : end + 2] == "+=") and (not before or before in ASSIGNMENT_START):
             text_assignments[name] = text_assignments.get(name, 0) + 1
     for name in used:
@@ -436,7 +496,8 @@ def assigned_values(tokens: list[str], text: str, inherited: dict | None = None)
             and not ifs
         )
 
-    certain = certain_names(tokens)
+    if certain is None:
+        certain = certain_names(tokens)
     table = {
         name: Value(
             frozenset(values), name in unknown, name in unknown and branch_only(name),

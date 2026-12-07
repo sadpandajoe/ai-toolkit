@@ -381,6 +381,15 @@ PUSH_BRANCH_UNREADABLE = (
 
 EXPANSION = re.compile(r"[$`]")
 MAIN_REF = re.compile(r"(?:refs/)?(?:heads/)?(?:main|master)")
+MAIN_NAMES = tuple(prefix + name for prefix in ("", "heads/", "refs/heads/") for name in ("main", "master"))
+
+
+def may_glob_main(dest: str) -> bool:
+    """A destination with `?` or `[...]` that the shell may expand to main/master, where a file of
+    that name stands (`git push origin +mai?` is `+main` beside a file `+main`)."""
+    return bool(re.search(r"[?\[]", dest)) and any(fnmatch.fnmatchcase(name, dest) for name in MAIN_NAMES)
+
+
 SUBSTITUTION = re.compile(r"\$\(|`")
 PUSH_WORD_UNREADABLE = (
     "the guard cannot read the push word `{word}` ({why}), so it may force the push or name "
@@ -691,7 +700,7 @@ def check_push(action: dict) -> None:
                 f"`{dest}` is expanded by the shell), and force-pushing or deleting main/master "
                 "is not allowed. Name the branch (`git push --force origin <branch>`)."
             )
-        if MAIN_REF.fullmatch(dest or "") or "*" in dest:  # a glob may be main
+        if MAIN_REF.fullmatch(dest or "") or "*" in dest or may_glob_main(dest):  # a glob may be main
             dest_main = True
             if deleting_ref:
                 delete_push = True

@@ -98,9 +98,12 @@
     are read (`$(printf 'gh pr ready 12'); echo '|'`);
   - spellings one past what the eighth review's fixes read: a `git config`
     option by a unique prefix or `-t` (`--unset-a`, `--fil`); pwsh's
-    `-Command` behind a switch (`-Interactive -Command`); any `xargs` replace
-    string, `parallel` and `fd -x` (`xargs -I % git push % origin main`);
-    `shift` and positional operator forms (`${1:-x}`, `${!#}`); a variable
+    `-Command` behind a switch (`-Interactive -Command`); `xargs`' replace
+    string where it stands (`-I`, `-J`, `-i`, `--replace`), `parallel` and `fd
+    -x` (`xargs -I % git push % origin main`); `shift` (and a command word
+    that may be it: `s=shift; $s`), `${!#}` and a positional default, which
+    is the call's word or the default (`${1:-feature}`); a push destination
+    the shell may glob to main (`+mai?`); a variable
     set only to git behind `setsid` (`G=git; P=push; setsid $G $P --force
     origin main`); `export HUSKY; HUSKY=0`, a hook or config variable set in a
     body, `eval` text, by `read`, `printf -v`, `for` or an append, or with a

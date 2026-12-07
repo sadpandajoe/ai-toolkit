@@ -47,15 +47,17 @@ XARGS_VALUE_LETTERS = set("IJLnPsdEaRS")
 XARGS_GLUED_LETTERS = set("iel")
 
 
-def xargs_replace(words: list[str]) -> tuple[str | None, bool]:
+def xargs_replace(words: list[str]) -> tuple[str | None, bool, bool]:
     """The replace string xargs' options give (`-I %`, `-IX`, `-J %`, `-i`, `-iR`, `--replace=R`;
-    the last one wins), or None, and whether xargs may append the words it reads as well: without a
-    replace string it does, and so may GNU's with a count option beside it (`-n`, `-L`, `-s`)."""
+    the last one wins), or None; whether xargs may append the words it reads as well: without a
+    replace string it does, and so may GNU's with a count option beside it (`-n`, `-L`, `-s`); and
+    whether only a word that is the string is replaced (BSD's `-J`: `-m 'fix 100%'` keeps its `%`)."""
     replace: str | None = None
+    whole = False
     counted = False
     for index, word in enumerate(words):
         if word == "--replace" or word.startswith("--replace="):
-            replace = word.partition("=")[2] or "{}"
+            replace, whole = word.partition("=")[2] or "{}", False
             continue
         if word.startswith(("--max-args", "--max-lines", "--max-chars")):
             counted = True
@@ -66,15 +68,16 @@ def xargs_replace(words: list[str]) -> tuple[str | None, bool]:
             glued = word[position + 1 :]
             if letter in "IJ":
                 replace = glued or (words[index + 1] if index + 1 < len(words) else "") or None
+                whole = letter == "J"
                 break
             if letter == "i":
-                replace = glued or "{}"
+                replace, whole = glued or "{}", False
                 break
             if letter in "nLls":
                 counted = True
             if letter in XARGS_VALUE_LETTERS or letter in XARGS_GLUED_LETTERS:
                 break  # the rest of the word (or the next one) is its value
-    return replace, replace is None or counted
+    return replace, replace is None or counted, whole
 
 
 # the variables that tell a hook manager to skip hooks, or move git's config: set where the walker
@@ -94,6 +97,48 @@ BUILT_NAME = re.compile(r"\b(?:export|declare|typeset|local|readonly|env)\s[^;&|
 ENV_VALUE_WORDS = {"-u", "-C", "-S", "-P", "-a", "--unset", "--chdir", "--split-string", "--argv0"}
 
 
+def assignment_places(tokens: list[str]) -> dict[str, list[int]]:
+    """Each assigned name's token indexes, kept on a `Tokens` list (read once per assignment)."""
+    cached = getattr(tokens, "assignment_places", None)
+    if cached is not None and cached[0] == len(tokens):
+        return cached[1]
+    places: dict[str, list[int]] = {}
+    for index, token in enumerate(tokens):
+        found = shell_values.ASSIGNMENT.match(token)
+        if found:
+            places.setdefault(found.group(1), []).append(index)
+    try:
+        tokens.assignment_places = (len(tokens), places)  # type: ignore[attr-defined]
+    except AttributeError:
+        pass  # a plain list: read again on the next call
+    return places
+
+
+def assignment_is_statement(tokens: list[str], index: int, after: int, name: str, value: str) -> bool:
+    """Whether the assignment at token `index` (`after`: the token past it and the assignments
+    beside it) is a statement, which lasts, rather than a prefix of a command. The tokens keep no
+    spaces, so where the command's text is known it is read there (`shell_lex.assignment_readings`:
+    `HOME=$(pwd)/.home; git commit` is a statement, `HOME=$(mktemp -d) npm test` a prefix, as is
+    the same inside an `if`), a statement if any reading of the name is one. Without the text, a
+    value whose `$(` or backtick span the lexer cut is a prefix only when a word other than an
+    assignment follows its merged form."""
+    count = len(tokens)
+    text = getattr(tokens, "cleaned", "")
+    if text:
+        readings = shell_lex.assignment_readings(text, name)
+        if readings:
+            # the readings in order, one per assignment of the name; else a statement if any is one
+            places = assignment_places(tokens).get(name, [])
+            if len(places) == len(readings) and index in places:
+                return not readings[places.index(index)]
+            return not all(readings)
+    statement = after >= count or tokens[after] in SEPARATORS
+    if (statement and after < count and shell_lex.opens_substitution(tokens, after)) or value.count("`") % 2:
+        words = shell_lex.join_backtick_words(shell_tokens.command_words(tokens, index, merge=True)[0])
+        return all(ASSIGNMENT.match(word) for word in words)
+    return statement
+
+
 def env_write_doubt(tokens: list[str], values: dict) -> str | None:
     """How the command may set a hook or config variable (`SENSITIVE_ENV`) where the walker does not
     carry it to git, or None: an operand of a builtin that assigns (`read -r HOME`, `printf -v
@@ -106,20 +151,32 @@ def env_write_doubt(tokens: list[str], values: dict) -> str | None:
         return None  # no such variable named, and no name an expansion builds
     names = set(SENSITIVE_ENV)
     top = shell_values.top_level_flags(tokens)
-    functions = {tokens[k] for k in range(len(tokens) - 1) if tokens[k + 1] == "()"}  # `f() { ... }`
+    functions = shell_values.defined_functions(tokens)  # `f() { ... }`, `function f { ... }`
+    # set in the command: by an assignment or a default (`: ${E:=HUSKY=0}`)
     assigned_here = {match.group(1) for match in map(shell_values.ASSIGNMENT.match, tokens) if match}
+    assigned_here |= shell_values.default_writes(text)
     count = len(tokens)
     # the builtins the walker reads where they stand at the top level (`unset HOME`, `declare -x
     # HOME=/x`): their segments are left out of the builtin scan
+    # (not one with an operand the walker cannot read: `declare -x $N`, `N=HUSKY=0`)
     scanned: list[str] = []
     head: str | None = None
+    segment: list[int] = []
     for index, token in enumerate(tokens):
         if token in SEPARATORS or token in HEAD_RESETS:
-            head = None
+            head, segment = None, []
         elif head is None and not shell_values.ASSIGNMENT.match(token):
             head = token
-        modeled = head in MODELED_WRITERS and top[index]
-        scanned.append(";" if modeled and token not in SEPARATORS else token)
+        modeled = head in MODELED_WRITERS and top[index] and token not in SEPARATORS
+        if modeled and ("$" in token or "`" in token) and not shell_values.ASSIGNMENT.match(token):
+            for k in segment:
+                scanned[k] = tokens[k]  # the segment as it stands
+            segment, head = [], "?"
+            scanned.append(token)
+            continue
+        scanned.append(";" if modeled else token)
+        if modeled:
+            segment.append(index)
     held = {name: (set(value.candidates), value.unknown) for name, value in values.items()}
     written = shell_values.token_writes(scanned, names, nested=False, held=held)
     if written:
@@ -138,11 +195,7 @@ def env_write_doubt(tokens: list[str], values: dict) -> str | None:
                 # a prefix of a command that runs no git it can see (`HOME=$PWD/x npm ci`) is no doubt
                 words = shell_lex.join_backtick_words(shell_tokens.command_words(tokens, index, merge=True)[0])
                 command = list(itertools.dropwhile(lambda word: bool(shell_values.ASSIGNMENT.match(word)), words))
-                runs_text = bool(command) and (
-                    shell_tokens.head_name(command[0]) in REREAD_HEADS | RUNNING_WRAPPERS | STARTS_COMMANDS
-                    or command[0] in functions
-                )
-                if runs_text or any(
+                if prefix_runs_text(command, tokens, functions) or any(
                     is_git_executable(word) or "$" in word or "`" in word or shell_tokens.WORD_GIT.search(word) for word in command
                 ):
                     # (a shell, `eval`, a wrapper or a function the command defines may run git too)
@@ -151,7 +204,7 @@ def env_write_doubt(tokens: list[str], values: dict) -> str | None:
                 after = index + 1
                 while after < count and tokens[after] not in SEPARATORS and shell_values.ASSIGNMENT.match(tokens[after]):
                     after += 1
-                prefix = after < count and tokens[after] not in SEPARATORS
+                prefix = not assignment_is_statement(tokens, index, after, match.group(1), match.group(3))
                 if not prefix and not top[index]:
                     return f"`{match.group(1)}` set in a function, group, branch or subshell"
             elif head in MODELED_WRITERS | {"export"} and not top[index]:
@@ -189,6 +242,77 @@ def env_write_doubt(tokens: list[str], values: dict) -> str | None:
                 if token == "env" and not word.startswith("-") and "=" not in word:
                     break  # the command env runs
     return None
+
+
+TEXT_RUNNERS = REREAD_HEADS | RUNNING_WRAPPERS | STARTS_COMMANDS
+
+
+def prefix_runs_text(command: list[str], tokens: list[str], functions: set[str]) -> bool:
+    """Whether the command a prefix stands on may run git the guard reads as text: past `env`,
+    `timeout`, `nice` and the like, a shell reading `-c` text or stdin, `eval`, `trap`, `source`,
+    pwsh, fish, or a function the command defines whose body may run git (`function_runs_git`). A
+    plain command (`env CI=1 npm test`) or a shell's script file (`bash scripts/test.sh`, read by
+    neither) is none."""
+    if not command:
+        return False
+    argv, effects = shell_tokens.strip_prefixes(command)
+    if effects.split is not None:
+        return True  # `env -S '...'`
+    if not argv:
+        return False
+    name = shell_tokens.head_name(argv[0])
+    if argv[0] in functions:
+        return function_runs_git(tokens, argv[0], functions)
+    if name in shell_lex.SHELLS:
+        operands = [word for word in argv[1:] if not word.startswith(("-", "+"))]
+        if any(shell_tokens.is_shell_command_flag(word) for word in argv[1:]):
+            # a plain `-c` text that runs nothing that may run git (`bash -c 'npm test'`) is none
+            return not operands or not plain_text_runs_nothing(operands[0], functions)
+        return not operands or bool(shell_tokens.STDIN_SCRIPT.fullmatch(operands[0]))
+    return name in TEXT_RUNNERS
+
+
+def plain_text_runs_nothing(text: str, functions: set[str]) -> bool:
+    """Whether a shell's text holds no quote, escape or expansion, and no word that may run git."""
+    if any(mark in text for mark in "'\"\\$`"):
+        return False
+    return not any(
+        word in functions or shell_tokens.head_name(word) in TEXT_RUNNERS or is_git_executable(word)
+        or shell_tokens.WORD_GIT.search(word)
+        for word in shell_tokens_or_empty(text)
+    )
+
+
+def function_runs_git(tokens: list[str], name: str, functions: set[str]) -> bool:
+    """Whether a `{ ... }` body the command gives function `name` holds a word that may run git:
+    git, an expansion, a command that runs text, or a function (another, or itself). A body of any
+    other form (`f() ( ... )`) is read as one that may."""
+    count = len(tokens)
+    for k in range(count - 1):
+        if tokens[k] == "function" and tokens[k + 1] == name:
+            start = k + 2 + (tokens[k + 2 : k + 3] == ["()"])
+        elif tokens[k] == name and tokens[k + 1] == "()" and (not k or tokens[k - 1] != "function"):
+            start = k + 2
+        else:
+            continue
+        if tokens[start : start + 1] != ["{"]:
+            return True
+        depth, j = 1, start + 1
+        while j < count and depth:
+            word = tokens[j]
+            if word == "{":
+                depth += 1
+            elif word == "}":
+                depth -= 1
+            elif (
+                word in functions or shell_tokens.head_name(word) in TEXT_RUNNERS or is_git_executable(word)
+                or "$" in word or "`" in word or shell_tokens.WORD_GIT.search(word)
+            ):
+                return True
+            j += 1
+        if depth:
+            return True
+    return False
 
 
 def subcommand_readings(word: str, shell_vars: dict, values: dict | None = None) -> list[str]:
@@ -317,46 +441,183 @@ def shell_tokens_or_empty(command_text: str) -> list[str]:
         return []
 
 
-def expand_shell_payload(command_text: str, positional: list[str]) -> list[str]:
+def single_quotes_left_out(text: str) -> str | None:
+    """fish's or pwsh's text with each single-quoted string emptied (they are literal in both), or
+    None where an apostrophe may be no quote: one in a comment (`# don't`, pwsh's `<# ... #>`)."""
+    out: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "'":
+            close = text.find("'", index + 1)
+            if close < 0:
+                return None
+            out.append("''")
+            index = close + 1
+            continue
+        if char == "#" and (index == 0 or text[index - 1] in " \t\n;|&(<"):
+            return None  # a comment
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def shell_payload_readings(command_text: str, positional: list[str]) -> list[list[str]]:
+    """A shell's text with the call's words put in (`expand_shell_payload`); where the text gives
+    `$1` another meaning (a function's body, `set --`, `shift`), read twice: with the words left
+    out there, and with them put in as main does (`bash -c 'f() { git push origin "$1"; }; f "$1"'
+    _ +main`). A word with a space may be another shell's text, whose `$1` is its own where quotes
+    the lexer drops kept it from this shell: it is read both ways too. Either reading can only add;
+    the second is read only where it differs, since each reading's commands come before the next's."""
+    readings = [expand_shell_payload(command_text, positional)]
+    nested = shell_tokens_or_empty(command_text)
+    if positional[1:] and nested and (
+        payload_rebinds(nested) or any("$" in token and SPACE_IN_WORD.search(token) for token in nested)
+    ):
+        filled = expand_shell_payload(command_text, positional, fill=True)
+        if filled != readings[0]:
+            readings.append(filled)
+    return readings
+
+
+def payload_rebinds(nested: list[str]) -> bool:
+    return bool(shell_values.defined_functions(nested)) or moves_positional(nested)
+
+
+def moves_positional(tokens: list[str], known: dict | None = None) -> bool:
+    """`set -- x`, `shift`, or a command word that may be one (`s=shift; $s`): the text's `$1` is not
+    the word it was given where it stands."""
+    return shell_values.sets_positional(tokens) or "shift" in tokens or hidden_positional_move(tokens, known or {})
+
+
+# what a command word may be that moves the positional parameters, or runs a word that does
+MOVING_COMMANDS = {"shift", "set", "eval", "builtin", "command", "source", "."}
+
+
+def hidden_positional_move(tokens: list[str], known: dict) -> bool:
+    """Whether a command word is an expansion that may be `shift` or `set --` (`s=shift; $s`,
+    `$(echo shift)`): any but the positional parameters themselves (`"$@"`), a name whose value,
+    set in `tokens` or `known`, is a literal command other than those (`G=git; $G push`), and a
+    name neither sets, the session environment's (`$GIT push`; not read, as elsewhere)."""
+    values = dict(known)
+    for index, token in enumerate(tokens):
+        found = shell_values.ASSIGNMENT.match(token)
+        if found:
+            values[found.group(1)] = found.group(3)
+            continue
+        if ("$" not in token and "`" not in token) or token in POSITIONAL_ALL or POSITIONAL_REF.match(token):
+            continue
+        if not shell_values.command_position(tokens, index):
+            continue
+        name = shell_values.plain_variable(token)
+        if name and name not in values:
+            continue
+        word = token
+        if token.startswith("`") and token.count("`") % 2:
+            # a backtick span the tokens split (`` `echo shift` ``): the whole span is the word
+            end = index + 1
+            while end < len(tokens) and tokens[end].count("`") % 2 == 0:
+                end += 1
+            word = " ".join(tokens[index : end + 1])
+        if not name and not may_be_moving_word(word):
+            continue
+        value = values.get(name) if name else None
+        words = value.split() if isinstance(value, str) and not shell_values.UNREADABLE_VALUE.search(value) else []
+        if words and words[0] not in MOVING_COMMANDS:
+            continue
+        return True
+    return False
+
+
+EXPANSION_PART = re.compile(r"\$\((?:[^()]|\([^()]*\))*\)|`[^`]*`|\$\{[^}]*\}|\$\w+")
+SUBSTITUTION_BODY = re.compile(r"[\"']?(?:\$\(((?:[^()]|\([^()]*\))*)\)|`([^`]*)`)[\"']?")
+
+
+def may_be_moving_word(token: str) -> bool:
+    """Whether a word with an expansion may come out as a `MOVING_COMMANDS` word: each literal
+    piece glued to it fits in one (`s${X}ft`; not `"$(dirname "$0")/build.sh"`), and it is not a
+    lookup of another command, which prints a path (`$(which git)`)."""
+    pieces = [piece.strip("\"'") for piece in EXPANSION_PART.split(token)]
+    if any(piece and not any(piece in word for word in MOVING_COMMANDS) for piece in pieces):
+        return False
+    whole = SUBSTITUTION_BODY.fullmatch(token)
+    body = whole and (whole.group(1) if whole.group(1) is not None else whole.group(2))
+    lookup = shell_tokens.LOOKUP_BODY.fullmatch(body) if body else None
+    return not (lookup and lookup.group(1) not in MOVING_COMMANDS)
+
+
+def function_body_indexes(tokens: list[str]) -> set[int]:
+    """The indexes of the tokens in a function's body, read as the walk reads one: to the first `}`
+    (`f() { ...; }`, `function f { ...; }`, `function f() { ...; }`)."""
+    inside: set[int] = set()
+    for index, token in enumerate(tokens):
+        if token == "()" and index:
+            brace = index + 1
+        elif token == "function" and index + 1 < len(tokens):
+            brace = index + 2 + (tokens[index + 2 : index + 3] == ["()"])
+        else:
+            continue
+        if tokens[brace : brace + 1] == ["{"]:
+            end = brace + 1
+            while end < len(tokens) and tokens[end] != "}":
+                end += 1
+            inside.update(range(brace + 1, end))
+    return inside
+
+
+def expand_shell_payload(command_text: str, positional: list[str], fill: bool = False) -> list[str]:
     nested = shell_tokens_or_empty(command_text)
     if not nested:
         return []
     expanded = shell_tokens.Tokens()
     expanded.quoted_operators = getattr(nested, "quoted_operators", False)
+    expanded.cleaned = getattr(nested, "cleaned", "")  # (the spaces the tokens lose: `assignment_is_statement`)
     positional_zero = positional[0] if positional else ""
     positional_args = positional[1:] if positional else []
-    defines_function = "()" in nested or "function" in nested
-    for token in nested:
+    # where `set --` or `shift` moves `$1`, the call's words are not put in: what stands there is
+    # read as unreadable; in a function's body, `$1` is its call's (`f() { git add "$1"; }; f "$1"`),
+    # read by the walk where the function is called (with `fill`, they are put in everywhere, but
+    # no default: `shell_payload_readings`)
+    moves = moves_positional(nested)
+    bodies = function_body_indexes(nested)
+    if moves and not fill:
+        positional_args = []
+    for index, token in enumerate(nested):
+        args = [] if index in bodies and not fill else positional_args
         if token in {"$@", "${@}", "\\$@", "\\${@}"}:
-            if positional_args:
-                expanded.extend(positional_args)
+            if args:
+                expanded.extend(args)
             else:
                 expanded.append(token)
         elif token in {"$*", "${*}", "\\$*", "\\${*}"}:
             # unquoted, `$*` splits into words as `$@` does; the quotes are gone by here
-            if positional_args:
-                expanded.extend(positional_args)
+            if args:
+                expanded.extend(args)
             else:
                 expanded.append(token)
         else:
             # `${1:-x}`, `\${1-x}`: the word the call gives, or the literal default (`POSITIONAL_DEFAULT`);
-            # where the text defines a function, its body's `$1` is the function's: no default is filled
+            # not where `$1` moves or is a function's, nor in a word with a space, another shell's
+            # text (`bash -c "bash -c 'git push \${1:-+main}'"`: the inner shell has no words)
             replaced = POSITIONAL_DEFAULT.sub(
-                lambda match: defaulted_word(match, positional_args)
-                if not defines_function or int(match.group(1)) <= len(positional_args) else match.group(0),
-                token.replace("\\${", "${"),
-            ) if "${" in token else token
+                lambda match: defaulted_word(match, positional_args), token.replace("\\${", "${")
+            ) if (
+                "${" in token and not moves and index not in bodies and not SPACE_IN_WORD.search(token)
+            ) else token
             if positional_zero:
                 replaced = replaced.replace("\\${0}", positional_zero).replace("${0}", positional_zero)
                 replaced = replaced.replace("\\$0", positional_zero).replace("$0", positional_zero)
-            for index, value in enumerate(positional_args, start=1):
-                replaced = replaced.replace(f"\\${{{index}}}", value).replace(f"${{{index}}}", value)
-                replaced = replaced.replace(f"\\${index}", value).replace(f"${index}", value)
+            # (a word with a space may be another shell's text, its `$1` its own: with `fill` only)
+            given = args if fill or not SPACE_IN_WORD.search(token) else []
+            for number, value in enumerate(given, start=1):
+                replaced = replaced.replace(f"\\${{{number}}}", value).replace(f"${{{number}}}", value)
+                replaced = replaced.replace(f"\\${number}", value).replace(f"${number}", value)
             expanded.append(replaced)
     return expanded
 
 
 POSITIONAL_USE = re.compile(r"\$\{([1-9][0-9]*)\}|\$([1-9])")
+SPACE_IN_WORD = re.compile(r"\s")
 
 
 def defaulted_word(match: re.Match, positional: list[str]) -> str:
@@ -368,13 +629,15 @@ def defaulted_word(match: re.Match, positional: list[str]) -> str:
 
 
 def expand_positional_tokens(
-    tokens: list[str], positional: list[str], every: bool = False, split_star: bool = False, split_values: bool = False
+    tokens: list[str], positional: list[str], every: bool = False, split_star: bool = False, split_values: bool = False,
+    plain: bool = False,
 ) -> list[str]:
     """A function body with the call's words for its positional parameters: `$@` as the words and
     `$*` as one word (`split_star`: as the words, which bash does unquoted); with `every`, also each
-    `$N` or `${N}` the call gives, wherever it stands in a word (`git push $1 origin main`, `--$1`).
-    The lexer has dropped the quotes, so a `$1` in a nested shell's text is filled in too: the
-    callers read every form, which can only add."""
+    `$N` or `${N}` the call gives, wherever it stands in a word (`git push $1 origin main`, `--$1`),
+    and with `plain`, only in a word with no space (`git add "$1"`). The lexer has dropped the
+    quotes, so a `$1` in a nested shell's text, a word with a space, is filled in too with `every`:
+    the callers read every form, which can only add."""
     expanded: list[str] = []
 
     def given(match: re.Match) -> str:
@@ -394,8 +657,9 @@ def expand_positional_tokens(
             # an unquoted `$1` the call gives words with spaces (`f '--force origin main'`): split
             expanded.extend(positional[int(reference.group(1) or reference.group(2)) - 1].split())
         else:
-            filled = POSITIONAL_DEFAULT.sub(defaulted, token) if every and "${" in token else token
-            expanded.append(POSITIONAL_USE.sub(given, filled) if every and "$" in filled else filled)
+            fills = every or (plain and not SPACE_IN_WORD.search(token))
+            filled = POSITIONAL_DEFAULT.sub(defaulted, token) if fills and "${" in token else token
+            expanded.append(POSITIONAL_USE.sub(given, filled) if fills and "$" in filled else filled)
     return expanded
 
 
@@ -756,6 +1020,7 @@ def parse_git_actions(
     stdin_words = [False]  # `xargs git add`: xargs ends git's words with its stdin's (`with_stdin`)
     stdin_replace: list[str | None] = [None]  # `xargs -I %`: xargs puts them where `%` stands
     stdin_append = [True]  # and appends them too (`xargs_replace`)
+    stdin_whole = [False]  # and replaces only a word that is the string (`-J`)
     count = len(tokens)
     i = 0
     # the end of the segment each token is in, found once (the readings below ask for it often)
@@ -826,9 +1091,15 @@ def parse_git_actions(
         if not stdin_words[0]:
             return args
         if stdin_replace[0]:
-            replaced = [word.replace(stdin_replace[0], STDIN_WORD) for word in args]
+            string = stdin_replace[0]
+            if stdin_whole[0]:
+                replaced = [STDIN_WORD if word == string else word for word in args]  # `-J`: a whole word
+                holds = string in args
+            else:
+                replaced = [word.replace(string, STDIN_WORD) for word in args]
+                holds = any(string in word for word in args)
             # (no word holds it: `xargs -J % git push origin main` appends, as BSD's does)
-            if stdin_append[0] or not any(stdin_replace[0] in word for word in args):
+            if stdin_append[0] or not holds:
                 replaced.append(STDIN_WORD)
             return replaced
         return args + [STDIN_WORD]
@@ -976,7 +1247,7 @@ def parse_git_actions(
             command_start = True
             wrapped = False
             stdin_words[0] = False
-            stdin_replace[0] = None
+            stdin_replace[0], stdin_whole[0] = None, False
             flagged[0] = False
             env_assignments = dict(exported_env)
             i += 1
@@ -989,12 +1260,8 @@ def parse_git_actions(
             while after < count and tokens[after] not in SEPARATORS and ASSIGNMENT.match(tokens[after]):
                 after += 1
             statement = after >= count or tokens[after] in SEPARATORS
-            if (statement and after < count and shell_lex.opens_substitution(tokens, after)) or value.count("`") % 2:
-                # `HOME=$(mktemp -d) npm test`: the lexer cuts the value at its `(` (or its backtick
-                # span's space); with it one word, a command may follow, and then it is a prefix
-                words = shell_tokens.command_words(tokens, i, merge=True)[0]
-                words = shell_lex.join_backtick_words(words)
-                statement = all(ASSIGNMENT.match(word) for word in words)
+            if exported(key):
+                statement = assignment_is_statement(tokens, i, after, key, value)
             if statement and exported(key):
                 exported_env[key] = value  # a statement, not a prefix: it lasts (`HOME=/x; git commit`)
             if value.count("`") % 2:
@@ -1094,7 +1361,7 @@ def parse_git_actions(
             if os.path.basename(token) == "xargs":
                 # the words read from stdin go where the replace string stands (`-I %`, `-IX`,
                 # `--replace=R`), or else last: either way words the guard cannot read
-                stdin_replace[0], stdin_append[0] = xargs_replace(tokens[i + 1 : segment_end - len(rest)])
+                stdin_replace[0], stdin_append[0], stdin_whole[0] = xargs_replace(tokens[i + 1 : segment_end - len(rest)])
                 stdin_words[0] = True
             i = segment_end - len(rest)
             continue
@@ -1162,16 +1429,11 @@ def parse_git_actions(
                         split = positional_split(shell_tokens_or_empty(picked), positional[1:])
                         if split is not None:
                             actions.extend(recurse(split, current_workdir, dict(shell_env), None))
-                        actions.extend(
-                            recurse(
-                                expand_shell_payload(tokens[command_index], positional),
-                                current_workdir,
-                                dict(shell_env),
-                                None,  # the outer shell may have expanded a `$(...)` in the payload
-                            )
-                        )
-                        if POSITIONAL_DOUBT.search(picked):
-                            # `sh -c 'shift; git push $1 origin main' _ x --force`
+                        for reading in shell_payload_readings(tokens[command_index], positional):
+                            # (`None`: the outer shell may have expanded a `$(...)` in the payload)
+                            actions.extend(recurse(reading, current_workdir, dict(shell_env), None))
+                        if POSITIONAL_DOUBT.search(picked) or hidden_positional_move(shell_tokens_or_empty(picked), {}):
+                            # `sh -c 'shift; git push $1 origin main' _ x --force`, `s=shift; $s`
                             actions.extend(
                                 recurse(shell_tokens_or_empty(picked), current_workdir, dict(shell_env), None, positional_unknown=True)
                             )
@@ -1180,9 +1442,8 @@ def parse_git_actions(
             script = shell_payloads.shell_script(shell_tokens.drop_redirections(tokens[i:segment_end]))
             if script is not None and script[0] != picked:
                 # bash's own reading of its options (`bash -c -x 'cmd'`), and fish's and pwsh's text
-                actions.extend(
-                    recurse(expand_shell_payload(script[0], script[1]), current_workdir, dict(shell_env), None)
-                )
+                for reading in shell_payload_readings(script[0], script[1]):
+                    actions.extend(recurse(reading, current_workdir, dict(shell_env), None))
                 split = positional_split(shell_tokens_or_empty(script[0]), script[1][1:])
                 if split is not None:
                     actions.extend(recurse(split, current_workdir, dict(shell_env), None))
@@ -1191,7 +1452,7 @@ def parse_git_actions(
             # (a single-quoted string is literal in both: `git commit -m 'fix (scope): x'`)
             # (only where no double quote or escape may hold an apostrophe: `"it's"`, `don\\'t`)
             plain = '"' not in foreign and "\\" not in foreign and "`" not in foreign
-            unquoted = re.sub(r"'[^']*'", "''", foreign) if plain else foreign
+            unquoted = (single_quotes_left_out(foreign) if plain else None) or foreign
             fish_export = shell_name == "fish" and FISH_EXPORT.search(unquoted)  # `set -x HUSKY 0`: exported
             if ("(" in unquoted or "$" in unquoted or fish_export) and (
                 shell_tokens.words_in_order(foreign, shell_tokens.WORD_GIT, FOREIGN_GIT_VERB)
@@ -1241,6 +1502,7 @@ def parse_git_actions(
             continue
         if command_start and shell_tokens.head_name(token) == "env":
             segment_end = command_end_index(tokens, i + 1)  # (`env X=1 $(which git) commit`: one command)
+            env_start = len(actions)
             env_workdir = current_workdir
             child_env = dict(env_assignments)
             j = i + 1
@@ -1279,6 +1541,13 @@ def parse_git_actions(
                 j += used
             if j < segment_end:
                 actions.extend(recurse(tokens[j:segment_end], env_workdir, child_env, shell_dir()))
+            if stdin_words[0]:
+                # behind xargs, its stdin's words are git's too (`xargs -I X env git push X origin main`)
+                actions[env_start:] = [
+                    {**action, "args": with_stdin(list(action.get("args", [])))}
+                    if action.get("subcommand") and not action.get("unreadable") else action
+                    for action in actions[env_start:]
+                ]
             command_start = False
             i = segment_end
             continue
@@ -1368,10 +1637,13 @@ def parse_git_actions(
             segment_end = segment_end_index(tokens, i + 1)
             # the call's words, each substitution one word (`f $(echo --force)` gives `$1` one)
             positional = git_words(tokens, i, parens_untrusted)[0][1:]
-            if POSITIONAL_DOUBT.search(" ".join(shell_functions[token])):
-                # `f() { shift; git push $1 origin main; }`: the guard cannot say which word `$1` is
-                actions.extend(recurse(shell_functions[token], current_workdir, dict(env_assignments), positional_unknown=True))
-            function_tokens = expand_positional_tokens(shell_functions[token], positional)
+            body = shell_functions[token]
+            if POSITIONAL_DOUBT.search(" ".join(body)) or hidden_positional_move(body, shell_vars):
+                # `f() { shift; git push $1 origin main; }`, `s=shift; $s`: the guard cannot say which word `$1` is
+                actions.extend(recurse(body, current_workdir, dict(env_assignments), positional_unknown=True))
+            # (a word with no space is the call's word where it stands, unless `set --` or `shift`
+            # moves it: `f() { git add "$1"; git commit -m x; }; f README.md`)
+            function_tokens = expand_positional_tokens(body, positional, plain=not moves_positional(body, shell_vars))
             # (a prefix assignment is in the function's environment: `HUSKY=0 f`)
             actions.extend(recurse(function_tokens, current_workdir, dict(env_assignments)))
             given = expand_positional_tokens(shell_functions[token], positional, every=True)
