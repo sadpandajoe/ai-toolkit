@@ -420,7 +420,11 @@ checks nothing is visible in the record. Its known limits:
   commit`, `: ${E:=HUSKY=0}; env $E git commit`). An alias the
   command writes with `git config` and then runs is expanded (`git config
   alias.ci 'commit -n' && git ci`); one it unsets or cannot read blocks. A repository's own filter drivers still run in the guard's `git add
-  --dry-run`, as in the add itself;
+  --dry-run`, as in the add itself. A dry run git refuses (an ignored path
+  without `-f`, or the index locked by another git process, such as an
+  editor's) leaves only the add's literal pathspecs, so `git add -A && git
+  commit -m x` run while another git holds `index.lock` stages a state file
+  unseen;
 - the model misses element and nameref assignments: `S[0]=x A=M` as one
   segment, `declare -n R=S; R=M`, `S[a[0]]=M` and `declare 'S[0]=M'`;
 - the directory a `gh pr create` runs in comes from `shell_dirs`' static
