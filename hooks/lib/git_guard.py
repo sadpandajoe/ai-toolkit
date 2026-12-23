@@ -9,16 +9,22 @@ with the reason on stderr, which the agent sees.
 Blocked:
 - `git commit --no-verify` / `-n`, `--no-gpg-sign`, and the `core.hooksPath`
   and `commit.gpgsign=false` overrides, also through `-c`, `--config-env`,
-  `GIT_CONFIG_*` and aliases;
-- `git push --no-verify`, force-pushing main or master, and deleting them;
+  `GIT_CONFIG_*`, aliases and `git config`; `--no-verify` and `--no-gpg-sign`
+  on a merge, rebase, cherry-pick or am; and `HUSKY=0`, `LEFTHOOK=0` or
+  `SKIP=...` on a commit or push;
+- `git push --no-verify`, force-pushing main or master, and deleting them. A
+  push with no refspec goes to the current branch, or to the branch a `git
+  switch` or `git checkout` earlier in the command names;
 - a commit that includes a local workflow state file (`STATE_FILES`) or any
   path under `.ai-toolkit/`, including files added
   earlier in the same command (`git add PROJECT.md && git commit`): the hook
   runs before the add, so the staged set is `git diff --cached` plus what those
-  adds would stage;
+  adds would stage, listed with `git ls-files`;
 - `gh pr create` (or `gh pr new`) without `--draft`, and `gh pr ready` and
   `gh pr merge`, unless the user set `AITK_PR_READY=1` in the environment the
-  session started with (set only when the user asked in words);
+  session started with (set only when the user asked in words); the same for
+  `gh pr revert` without `--draft` and for `gh api` calls that open, ready or
+  merge a pull request;
 - a command that assigns or exports any toolkit override itself (a prefix, an
   assignment-only segment, `env`, `export`/`declare`/`typeset`/`readonly`/
   `local`, a literal `+=` append, inside `bash -c`, `eval`, `env -S`, a
@@ -35,10 +41,18 @@ A command that mentions git or gh and cannot be parsed blocks; an internal
 error blocks a command that mentions git, gh or an override, and the wrapper
 fails closed on those when python3 is missing.
 
+The guard is for a cooperating agent's mistakes and shortcuts, not for evasion
+(docs/ARCHITECTURE.md). `tests/guard_commands.json` is its bar: what it blocks,
+what it allows and the mistakes it misses.
+
+Its own git queries only read, and take from the command only the variables that
+choose the repository, so evaluating a command runs and stages nothing.
+
 Known limits (a tripwire, not a shell sandbox): a git alias defined in a file
-the hook cannot read, `gh api` calls, and programs that run git themselves are
-not seen. Substitution bodies are scanned wherever they are quoted, so a
-single-quoted `$(...)` that only prints text blocks like a live one.
+the hook cannot read, API calls other than the ones above, and programs that run
+git themselves are not seen. A `$(...)` is scanned even in single quotes, so one
+that only prints text blocks like a live one; quoted here-documents, and
+single-quoted or escaped backticks, are read as text.
 
 Override-assignment check: a tripwire, not a sandbox. It is the opt-in token
 scan of `shell_tokens.commands(..., include_assignments=True)` and nothing more:
@@ -265,13 +279,21 @@ def git_base(action: dict) -> tuple[list[str], str]:
     return git_args, action["workdir"]
 
 
+# What a query takes from the command's environment: which repository and index, nothing git runs.
+REPOSITORY_VARIABLES = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"}
+
+
 def git_output(action: dict, args: list[str]) -> str | None:
+    """The output of a read-only git query where `action` runs, or None when git refuses it."""
     git_args, workdir = git_base(action)
-    env = os.environ.copy()
-    env.update(action.get("env", {}))
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    reads_config = args[0] == "config"  # looking a key up runs nothing the config names
+    for name, value in action.get("env", {}).items():
+        if name in REPOSITORY_VARIABLES or (reads_config and (name == "HOME" or name.startswith("GIT_CONFIG"))):
+            env[name] = value
     try:
         result = subprocess.run(
-            git_args + args,
+            [*git_args, "-c", "core.fsmonitor=false", *args],
             cwd=workdir,
             env=env,
             text=True,
@@ -433,8 +455,39 @@ def body_runs_git_commit_or_push(body: str) -> bool:
     return False
 
 
+QUOTED_HEREDOC = re.compile(r"<<-?\s*(['\"])(\w+)\1[^\n]*\n(?:.*?\n)??\s*\2(?=\s|$)", re.S)
+# A shell, `eval` or `source` at the start of a command: it may run the text it is given.
+RUNS_TEXT = re.compile(r"(?:^|[;&|(]|\bxargs\b[^\n]*|\bthen\b|\bdo\b)[ \t]*(?:(?:ba|z|da|fi)?sh|eval|source)\b", re.M)
+
+
+def without_inert_text(text: str) -> str:
+    """`text` without what the shell never expands: quoted here-documents, single-quoted
+    strings and escaped characters. Text a shell may still run is left as it is."""
+    if RUNS_TEXT.search(text):
+        return text
+    text = QUOTED_HEREDOC.sub("\n", text)
+    if "$(" in text or "<(" in text or "<<" in text:
+        return text  # inside these, quotes may delimit a command that another program runs
+    kept, quote, at = [], "", 0
+    while at < len(text):
+        char = text[at]
+        if quote == "'":
+            quote = "" if char == "'" else quote
+        elif char == "\\":
+            at += 1
+        elif char == "'" and not quote:
+            quote = "'"
+        else:
+            if char == '"':
+                quote = "" if quote else '"'
+            kept.append(char)
+        at += 1
+    return "".join(kept)
+
+
 def has_unsafe_git_substitution(command_text: str) -> bool:
-    return any(body_runs_git_commit_or_push(body) for body in substitution_bodies(command_text))
+    bodies = substitution_bodies(without_inert_text(command_text))
+    return any(body_runs_git_commit_or_push(body) for body in bodies)
 
 
 def segment_end_index(tokens: list[str], start: int) -> int:
@@ -889,23 +942,60 @@ def own_args(args: list[str]) -> list[str]:
 
 
 def paths_added(action: dict) -> list[str]:
-    """What `git add <args>` would stage, as repository paths where git can tell."""
+    """What `git add <args>` may stage: the paths it names, and those git lists for it."""
     args = own_args(action.get("args", []))
-    listed = git_output(action, ["add", "--dry-run", *args])
-    if listed is not None:
-        found = []
-        for line in listed.splitlines():
-            match = re.match(r"^add '(.*)'$", line.strip())
-            if match:
-                found.append(match.group(1))
-        return found
-    # The dry run failed (for example an ignored path without -f): fall back to
-    # the literal pathspecs, so a refused add still counts as an attempt.
-    return [arg for arg in args if not arg.startswith("-")]
+    named = [arg for arg in args if not arg.startswith("-")]
+    letters = {letter for arg in args if re.fullmatch(r"-[A-Za-z]+", arg) for letter in arg[1:]}
+    tracked_only = "u" in letters or "--update" in args
+    if not (named or tracked_only or "A" in letters or "--all" in args):
+        return []
+    listing = ["ls-files", "-z", "--full-name", "--modified"]
+    if not tracked_only:
+        listing.append("--others")
+    if "f" not in letters and "--force" not in args:
+        listing.append("--exclude-standard")
+    listed = git_output(action, [*listing, "--", *(named or [":/"])]) or ""
+    return [path for path in listed.split("\0") if path] + named
+
+
+def check_hook_variables(action: dict) -> None:
+    for name, value in action.get("env", {}).items():
+        if (name in {"HUSKY", "LEFTHOOK"} and value in {"0", "false"}) or (name == "SKIP" and value):
+            raise block(f"git {action['subcommand']} with {name}={value} skips the repository's hooks")
+
+
+def check_config_write(action: dict) -> None:
+    """`git config` that turns the repository's hooks or signing off for later commands.
+    Pointing `core.hooksPath` at a directory that exists turns hooks on (`.githooks`)."""
+    words = [arg for arg in own_args(action.get("args", [])) if not arg.startswith("-")]
+    if len(words) < 2:
+        return
+    key, value = words[-2].lower(), words[-1]
+    if key == "commit.gpgsign" and config_value_false(value):
+        raise block("git config commit.gpgsign false turns commit signing off")
+    if key == "core.hookspath" and not (value and os.path.isdir(os.path.join(action["workdir"] or "", value))):
+        raise block("git config core.hooksPath with no such directory turns the repository's hooks off")
+
+
+def check_replayed_commits(action: dict) -> None:
+    skipped = {"--no-verify", "--no-gpg-sign"} & set(own_args(action.get("args", [])))
+    if skipped:
+        raise block(f"git {action['subcommand']} {min(skipped)} skips the repository's hooks or signing")
+
+
+def branch_switched_to(action: dict) -> str | None:
+    """The branch a checkout or switch lands on when it names one existing branch; otherwise
+    None (a file, `-`, a new branch), and git is asked for the current branch instead."""
+    args = own_args(action.get("args", []))
+    if len(args) != 1 or args[0].startswith("-"):
+        return None
+    exists = git_output(action, ["rev-parse", "--verify", "--quiet", f"refs/heads/{args[0]}"])
+    return args[0] if exists else None
 
 
 def check_commit(action: dict, added_before: list[str]) -> None:
     args = own_args(action.get("args", []))
+    check_hook_variables(action)
     for raw_config in action.get("configs", []):
         key, value = config_pair(raw_config)
         key = key.lower()
@@ -949,12 +1039,13 @@ def check_commit(action: dict, added_before: list[str]) -> None:
 
 def check_push(action: dict) -> None:
     args = own_args(action.get("args", []))
+    check_hook_variables(action)
     for raw_config in action.get("configs", []):
         key, _value = config_pair(raw_config)
         if key.lower() == "core.hookspath":
             raise block("git push with core.hooksPath override bypasses pre-push hooks")
 
-    current_branch = (git_output(action, ["branch", "--show-current"]) or "").strip()
+    current_branch = action.get("branch") or (git_output(action, ["branch", "--show-current"]) or "").strip()
     push_force = False
     dest_main = False
     ref_wide = False
@@ -996,6 +1087,7 @@ def check_push(action: dict) -> None:
                 has_explicit_ref = True
         elif arg in {"--all", "--mirror"}:
             ref_wide = True
+            push_force = push_force or arg == "--mirror"  # a mirror push overwrites every ref
         elif arg.startswith("-") and not arg.startswith("--"):
             if "f" in arg[1:]:
                 push_force = True
@@ -1022,6 +1114,8 @@ def check_push(action: dict) -> None:
         dest = refspec.rsplit(":", 1)[-1]
         if dest == "HEAD":
             dest = current_branch
+        elif shell_var_name(dest) in action.get("main_names", ()):
+            dest = "main"
         if re.fullmatch(r"(refs/heads/)?(main|master)", dest or ""):
             dest_main = True
             if deleting_ref:
@@ -1159,6 +1253,34 @@ def check_override_assignment(command: str, cwd: str) -> None:
             raise Blocked(OVERRIDE_MESSAGE)
 
 
+API_PUBLISH_MESSAGE = (
+    "this `gh api` call opens, readies or merges a pull request, and only the user's explicit "
+    "request in words authorizes that. Open a draft with `gh pr create --draft` and leave the "
+    "rest to the user."
+)
+API_MUTATION = re.compile(
+    r"\b(?:createPullRequest|markPullRequestReadyForReview|mergePullRequest|enablePullRequestAutoMerge)\b"
+)
+API_CREATE_PATH = re.compile(r"(?:^|/)pulls/?$")
+API_MERGE_PATH = re.compile(r"(?:^|/)pulls/[^/]+/merge/?$")
+API_WRITE_FLAG = re.compile(r"-[fFX]|--(?:method|field|raw-field|input)\b")
+API_READ_METHOD = re.compile(r"(?:-X|--method)[ =]?GET\b", re.I)
+API_DRAFT_FIELD = re.compile(r"(?:-[fF]|--(?:raw-)?field=)?draft=true")
+
+
+def api_effect(args: list[str]) -> str | None:
+    """What a `gh api` call does to a pull request: "publish", "draft" (opens a draft) or None."""
+    if "graphql" in args:
+        return "publish" if any(API_MUTATION.search(arg) for arg in args) else None
+    if API_READ_METHOD.search(" ".join(args)) or not any(API_WRITE_FLAG.match(arg) for arg in args):
+        return None
+    if any(API_MERGE_PATH.search(arg) for arg in args):
+        return "publish"
+    if any(API_CREATE_PATH.search(arg) for arg in args):
+        return "draft" if any(API_DRAFT_FIELD.fullmatch(arg) for arg in args) else "publish"
+    return None
+
+
 def check_pr_publish(command: str, cwd: str, environ: dict[str, str]) -> None:
     """A non-draft `gh pr create`, `gh pr ready` and `gh pr merge` need the
     user's AITK_PR_READY=1, read only from the session environment."""
@@ -1182,6 +1304,10 @@ def check_pr_publish(command: str, cwd: str, environ: dict[str, str]) -> None:
         if {"-h", "--help"} & set(args):
             continue
         words = shell_tokens.positional(args, GH_GLOBAL_VALUE_FLAGS)
+        if words[:1] == ["api"] and api_effect(args) == "publish":
+            raise block(API_PUBLISH_MESSAGE)
+        if words[:2] == ["pr", "revert"] and not is_draft(args):
+            raise block(PR_PUBLISH_MESSAGE.format(verb="revert", effect=PR_PUBLISH_EFFECT["create"]))
         if words[:2] not in (["pr", "ready"], ["pr", "merge"], ["pr", "create"], ["pr", "new"]):
             continue
         if words[1] in {"create", "new"} and is_draft(args):
@@ -1189,6 +1315,10 @@ def check_pr_publish(command: str, cwd: str, environ: dict[str, str]) -> None:
         if words[1] == "ready" and "--undo" in args:
             continue  # converting back to a draft publishes nothing
         raise block(PR_PUBLISH_MESSAGE.format(verb=words[1], effect=PR_PUBLISH_EFFECT[words[1]]))
+
+
+# A variable the command sets to main or master (`BRANCH=main; git push -f origin "$BRANCH"`).
+MAIN_ASSIGNMENT = re.compile(r"\b(\w+)=[\"']?(?:main|master)[\"']?(?=[\s;&]|$)")
 
 
 def evaluate(command: str, cwd: str, environ: dict[str, str]) -> None:
@@ -1214,8 +1344,21 @@ def evaluate(command: str, cwd: str, environ: dict[str, str]) -> None:
     check_pr_publish(command, cwd, environ)
 
     actions: list[dict] = []
+    switched: dict[str, str | None] = {}
+    main_names = set(MAIN_ASSIGNMENT.findall(command))
     for action in parse_git_actions(tokens, cwd):
-        if action.get("subcommand") in {"commit", "push", "add"}:
+        subcommand = action.get("subcommand")
+        if subcommand in {"checkout", "switch"}:
+            switched[action["workdir"]] = branch_switched_to(action)
+        elif subcommand == "config":
+            check_config_write(action)
+        elif subcommand in {"merge", "rebase", "cherry-pick", "am"}:
+            check_replayed_commits(action)
+        elif subcommand == "stage":
+            subcommand = action["subcommand"] = "add"
+        action["branch"] = switched.get(action["workdir"])
+        action["main_names"] = main_names
+        if subcommand in {"commit", "push", "add"}:
             actions.append(action)
         else:
             actions.extend(expand_configured_alias(action))

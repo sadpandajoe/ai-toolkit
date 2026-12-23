@@ -58,6 +58,38 @@ read-only commands only. The reviewer contract goes in as system or developer
 instructions, and the diff (or a file such as `PLAN.md`) on stdin, so the
 worker needs no file pointers.
 
+## The git guard
+
+`hooks/lib/git_guard.py` reads a Bash command before it runs and blocks what
+`rules/universal.md` forbids. It is for a cooperating agent's mistakes and
+shortcuts: `git push -f` on the wrong branch, `--no-verify` to get past a slow
+hook, `git add -A` with notes lying around. It is not a sandbox. An agent
+that sets out to hide a command from it can, and closing one spelling only
+finds the next: a version that tried grew to 9,500 lines, never converged, and
+blocked ordinary work. GitHub's branch protection is the boundary for
+anything that has to hold.
+
+So the bar is a list of commands, not a grammar. `tests/guard_commands.json`
+holds what must block, what must stay allowed, and the mistakes the guard is
+known to miss. Change the guard for a command somebody really typed: ordinary
+work it blocked, or an honest mistake it let through. Add that command to the
+file first. A cleverer disguise is not a reason. The known gaps:
+
+- notes staged through a computed list (`git add $(git ls-files -o)`,
+  `... | xargs git add`);
+- a force-push to main inside a loop, to a branch from a substitution or a
+  default (`${BASE:-main}`), or after a `cd` inside parentheses;
+- hooks moved aside by hand, and pull request or branch changes made with
+  `curl` or through API calls other than opening, readying and merging a pull
+  request.
+
+A command that prints backticks escaped in double quotes, with `gh pr ready` or
+`gh pr merge` between them, is blocked though it is harmless.
+
+The guard's own git queries only read. They take from the command which
+repository and index to look at and nothing git would run, because a hook sees
+a command before anyone has approved it.
+
 ## Local notes
 
 `PROJECT.md`, `PROJECT_ARCHIVE.md`, `PLAN.md`, `WATCH.md`, `CHERRY_PICK.md`
