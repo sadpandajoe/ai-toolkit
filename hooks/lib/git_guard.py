@@ -2,8 +2,8 @@
 
 Run as `python3 -E -s hooks/lib/git_guard.py` with the PreToolUse payload on
 stdin (`hooks/prevent-project-commit.sh` does this). It imports only the
-standard library and its sibling `shell_tokens`, so it runs without the rest of
-the toolkit. Exit 0 allows, exit 2 blocks
+standard library and its siblings `shell_tokens` and `verify_record`, so it runs
+without the rest of the toolkit. Exit 0 allows, exit 2 blocks
 with the reason on stderr, which the agent sees.
 
 Blocked:
@@ -25,6 +25,11 @@ Blocked:
   session started with (set only when the user asked in words); the same for
   `gh pr revert` without `--draft` and for `gh api` calls that open, ready or
   merge a pull request;
+- `gh pr create` (or `gh pr new`), and a `gh api` call that opens a draft, when
+  no check has passed on the exact tree it opens: `scripts/verify.py` records
+  the runs (`verify_record`), and no override lifts this. The tree is HEAD's in
+  the directory the command runs in, or the `--head` branch's; a directory the
+  guard cannot follow, or a creation it cannot read, blocks;
 - a command that assigns or exports any toolkit override itself (a prefix, an
   assignment-only segment, `env`, `export`/`declare`/`typeset`/`readonly`/
   `local`, a literal `+=` append, inside `bash -c`, `eval`, `env -S`, a
@@ -197,6 +202,7 @@ import sys
 from typing import Iterator
 
 import shell_tokens
+import verify_record
 
 
 # Local workflow state that never belongs in a commit, matched by basename.
@@ -1159,10 +1165,35 @@ CREATE_VALUE_FLAGS = {
     "-a", "--assignee", "-B", "--base", "-b", "--body", "-F", "--body-file",
     "-H", "--head", "-l", "--label", "-m", "--milestone", "-p", "--project",
     "-r", "--reviewer", "-T", "--template", "-t", "--title", "-R", "--repo",
-    "--hostname",
+    "--hostname", "--attach", "--recover",
 }
 CREATE_SHORT_VALUE = {"a", "B", "b", "F", "H", "l", "m", "p", "r", "T", "t", "R"}
 DRAFT_FLAG = re.compile(r"(?<![\w-])(?:--draft(?:=(?:true|1|t))?|-[A-Za-z]*d[A-Za-z]*)(?![\w=-])")
+
+
+def create_flags(args: list[str]) -> tuple[bool, list[str]]:
+    """Whether a `gh pr create` argument list asks for help, and the `--head` branches it
+    names. A flag's value is no flag: `--title -h` asks for no help."""
+    asks_help, heads, at = False, [], 0
+    while at < len(args) and args[at] != "--":
+        arg, at = args[at], at + 1
+        name, equals, value = arg.partition("=")
+        if arg.startswith("-") and not arg.startswith("--"):
+            # a bundle such as `-dH other`: letters up to the first that takes a value
+            letters = arg[1:]
+            taker = next((i for i, letter in enumerate(letters) if letter in CREATE_SHORT_VALUE), None)
+            asks_help = asks_help or letters == "h"
+            if taker is None:
+                continue
+            name, value = f"-{letters[taker]}", letters[taker + 1 :].removeprefix("=")
+            equals = value
+        elif arg == "--help":
+            asks_help = True
+        if name in CREATE_VALUE_FLAGS and not equals and at < len(args):
+            value, at = args[at], at + 1
+        if name in {"-H", "--head"}:
+            heads.append(value)
+    return asks_help, heads
 
 
 def is_draft(args: list[str]) -> bool:
@@ -1259,7 +1290,7 @@ API_PUBLISH_MESSAGE = (
     "rest to the user."
 )
 API_MUTATION = re.compile(
-    r"\b(?:createPullRequest|markPullRequestReadyForReview|mergePullRequest|enablePullRequestAutoMerge)\b"
+    r"\b(?:(createPullRequest)|markPullRequestReadyForReview|mergePullRequest|enablePullRequestAutoMerge)\b"
 )
 API_CREATE_PATH = re.compile(r"(?:^|/)pulls/?$")
 API_MERGE_PATH = re.compile(r"(?:^|/)pulls/[^/]+/merge/?$")
@@ -1269,15 +1300,17 @@ API_DRAFT_FIELD = re.compile(r"(?:-[fF]|--(?:raw-)?field=)?draft=true")
 
 
 def api_effect(args: list[str]) -> str | None:
-    """What a `gh api` call does to a pull request: "publish", "draft" (opens a draft) or None."""
+    """What a `gh api` call does to a pull request: "create", "draft" (creates a draft),
+    "publish" (readies or merges it) or None."""
     if "graphql" in args:
-        return "publish" if any(API_MUTATION.search(arg) for arg in args) else None
+        mutation = API_MUTATION.search(" ".join(args))
+        return mutation and ("create" if mutation.group(1) else "publish")
     if API_READ_METHOD.search(" ".join(args)) or not any(API_WRITE_FLAG.match(arg) for arg in args):
         return None
     if any(API_MERGE_PATH.search(arg) for arg in args):
         return "publish"
     if any(API_CREATE_PATH.search(arg) for arg in args):
-        return "draft" if any(API_DRAFT_FIELD.fullmatch(arg) for arg in args) else "publish"
+        return "draft" if any(API_DRAFT_FIELD.fullmatch(arg) for arg in args) else "create"
     return None
 
 
@@ -1301,10 +1334,10 @@ def check_pr_publish(command: str, cwd: str, environ: dict[str, str]) -> None:
         if not found.is_gh:
             continue
         args = found.argv[1:]
-        if {"-h", "--help"} & set(args):
+        if create_flags(args)[0]:
             continue
         words = shell_tokens.positional(args, GH_GLOBAL_VALUE_FLAGS)
-        if words[:1] == ["api"] and api_effect(args) == "publish":
+        if words[:1] == ["api"] and api_effect(args) in {"create", "publish"}:
             raise block(API_PUBLISH_MESSAGE)
         if words[:2] == ["pr", "revert"] and not is_draft(args):
             raise block(PR_PUBLISH_MESSAGE.format(verb="revert", effect=PR_PUBLISH_EFFECT["create"]))
@@ -1315,6 +1348,118 @@ def check_pr_publish(command: str, cwd: str, environ: dict[str, str]) -> None:
         if words[1] == "ready" and "--undo" in args:
             continue  # converting back to a draft publishes nothing
         raise block(PR_PUBLISH_MESSAGE.format(verb=words[1], effect=PR_PUBLISH_EFFECT[words[1]]))
+
+
+PR_VERIFY_BLOCK = "`gh pr create` opens a PR only for a tree a check passed on, and {reason}. {remedy}"
+VERIFY_REMEDY_RUN = (
+    "Run the change's own test or acceptance command through `python3 {script} -- <command>`; "
+    "when only related checks can run here, add `--partial \"<what CI still runs>\"`. A command "
+    "that checks nothing is working around the hook. If nothing meaningful can run for this "
+    "change, stop and ask the user; with their agreement, record the closest real check with `--partial`."
+)
+VERIFY_REMEDY_FAILED = (
+    "Only a pass of that same command on this tree clears it; a different command does not. Fix "
+    "what fails and run it again through `python3 {script} -- <command>`; if the command itself "
+    "is wrong, stop and tell the user, who can open the PR from their own terminal, where this "
+    "hook does not run."
+)
+VERIFY_REMEDY_UNSTABLE = (
+    "Only a run of that same command that leaves the files as they were clears this tree; a "
+    "different command does not. Run it again through `python3 {script} -- <command>`; if it "
+    "rewrites files every time, commit what it writes or stop and tell the user."
+)
+VERIFY_REMEDY_UNCOMMITTED = (
+    "This checkout also holds changes the commit doesn't ({paths}); every check run here includes "
+    "them, so a new run cannot match the commit. Commit them if they belong to the change (a run "
+    "made before the commit counts once the commit holds exactly what it tested); otherwise stop "
+    "and tell the user. Deleting, reverting or ignoring work you didn't make to get past this is "
+    "working around the hook."
+)
+VERIFY_REMEDY_OTHER_BRANCH = (
+    "`verify.py` records the checkout it runs in, so run the check in a checkout of `{branch}` "
+    "and open the PR from there."
+)
+VERIFY_REMEDY_NO_BRANCH = "Open the PR from a checkout of that branch, after its check passed there."
+VERIFY_REMEDY_NO_CHECKOUT = "Run `gh pr create` from the repository, after its check passed there."
+VERIFY_REMEDY_NO_COMMIT = "Commit the change first, then run its check through `python3 {script} -- <command>`."
+PR_VERIFY_UNREADABLE = (
+    "this command could not be read in full, so the guard cannot rule out a `gh pr create` in it, "
+    "and the PR gate has no override. Run `gh pr create` as a plain command from the repository "
+    "and the rest as plain commands; if this one cannot be split, stop and tell the user."
+)
+VERIFY_SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "scripts", "verify.py")
+CREATE_WORD = re.compile(r"\b(create|new)\b")
+API_HEAD_FIELD = re.compile(r"(?:-[fF]|--(?:raw-)?field=)?head=(.+)")
+
+
+def refuse(reason: str, remedy: str, **values: str) -> Blocked:
+    return block(PR_VERIFY_BLOCK.format(reason=reason, remedy=remedy.format(script=VERIFY_SCRIPT, **values)))
+
+
+def require_verified(workdir: str, heads: list[str]) -> None:
+    top = verify_record.toplevel(workdir)
+    if top is None:
+        raise refuse(f"`{workdir}` is not inside a git checkout", VERIFY_REMEDY_NO_CHECKOUT)
+    if len(set(heads)) > 1:
+        named = ", ".join(f"`{head}`" for head in heads)
+        raise refuse(f"it names more than one `--head` branch ({named})", "Give `--head` once.")
+    current = verify_record.commit(top)
+    branch = heads[0].split(":", 1)[-1] if heads else ""
+    if heads:
+        target = verify_record.commit(top, branch)
+        if target is None:
+            raise refuse(f"its `--head` branch `{heads[0]}` is not a local branch the guard can read", VERIFY_REMEDY_NO_BRANCH)
+    else:
+        target = current
+        if target is None:
+            raise refuse("this checkout has no commit yet", VERIFY_REMEDY_NO_COMMIT)
+    ok, reason, record = verify_record.verdict(top, target, is_protected_path)
+    if ok:
+        return
+    # Name a remedy that can lift this block, or the model loops on one that cannot.
+    if target != current:
+        raise refuse(reason, VERIFY_REMEDY_OTHER_BRANCH, branch=branch)
+    pending = uncommitted(top, target)
+    if pending:
+        raise refuse(reason, VERIFY_REMEDY_UNCOMMITTED, paths=verify_record.listing(pending))
+    if record is not None:
+        raise refuse(reason, VERIFY_REMEDY_FAILED if record["exit"] != 0 else VERIFY_REMEDY_UNSTABLE)
+    raise refuse(reason, VERIFY_REMEDY_RUN)
+
+
+def uncommitted(top: str, target: str) -> list[str]:
+    """What a check run in this checkout would see that its commit `target` lacks."""
+    read = verify_record.worktree_paths(top, target, is_protected_path, verify_record.known_outputs(top))
+    return read[0] if read else []
+
+
+def check_pr_verified(command: str, cwd: str) -> None:
+    """`gh pr create` needs a passing `scripts/verify.py` record on the tree it opens."""
+    for found in shell_tokens.commands(command, cwd):
+        if found.unreadable:
+            raise block(PR_VERIFY_UNREADABLE)
+        if found.unresolved:
+            if shell_tokens.words_in_order(found.text, shell_tokens.WORD_GH, shell_tokens.WORD_PR, CREATE_WORD):
+                raise block(PR_VERIFY_UNREADABLE)
+            continue
+        if not found.is_gh:
+            continue
+        args = found.argv[1:]
+        words = shell_tokens.positional(args, GH_GLOBAL_VALUE_FLAGS)
+        if words[:2] in (["pr", "create"], ["pr", "new"]):
+            asks_help, heads = create_flags(args)
+            if asks_help:
+                continue
+        elif words[:1] == ["api"] and api_effect(args) in {"create", "draft"}:
+            heads = [match.group(1) for match in map(API_HEAD_FIELD.fullmatch, args) if match]
+        else:
+            continue
+        if found.workdir is None:
+            raise block(
+                "the guard cannot follow the directory this `gh pr create` runs in, so it "
+                "cannot check which commit it opens. Run it as a plain command from the repository."
+            )
+        require_verified(found.workdir, heads)
 
 
 # A variable the command sets to main or master (`BRANCH=main; git push -f origin "$BRANCH"`).
@@ -1342,6 +1487,7 @@ def evaluate(command: str, cwd: str, environ: dict[str, str]) -> None:
         raise block("git commit/push inside command substitution or process substitution bypasses safety checks")
 
     check_pr_publish(command, cwd, environ)
+    check_pr_verified(command, cwd)
 
     actions: list[dict] = []
     switched: dict[str, str | None] = {}

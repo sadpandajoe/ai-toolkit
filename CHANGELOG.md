@@ -12,6 +12,13 @@
   references are cut, and script output is left to each script's header.
   The incidents, script commands, org-data keys, authorization, validation
   labels, row vocabulary and report formats stay.
+- A PR opens only for a tested tree. `scripts/verify.py -- <command>` runs a
+  check and records the tree it ran on; the git guard blocks `gh pr create`
+  until the newest run of each command on that exact tree passed. `--partial`
+  records related checks only, with what CI still runs, and the PR's test plan
+  states the level. No override lifts it: when nothing meaningful can run, the
+  user's agreement goes into a `--partial` record. The session-start hook warns
+  when `SKIP_PR_GATE` is still set from v0.3, since it lifts nothing.
 - The git guard catches more honest mistakes: hooks or signing switched off by
   `HUSKY=0`, `LEFTHOOK=0`, `SKIP=` or `git config`, or by `--no-verify` on a
   merge or rebase; a force-push after switching to main, to a variable set to

@@ -58,6 +58,47 @@ read-only commands only. The reviewer contract goes in as system or developer
 instructions, and the diff (or a file such as `PLAN.md`) on stdin, so the
 worker needs no file pointers.
 
+## The PR gate
+
+A draft PR opens only for a tree a check passed on. `scripts/verify.py -- <command>`
+runs the check and records, in `.ai-toolkit/verify.json`, the commit it
+started from and the blob id of every path the working tree changed
+(`hooks/lib/verify_record.py`). Before `gh pr create`, the git guard compares
+that with `git diff --raw <base> <commit>`, where the commit is HEAD or the
+`--head` branch: a run before the commit counts once the commit holds exactly
+what was tested, and any edit in between does not. The newest run of each
+command on that tree must have passed, so a failed run blocks the tree until
+that same command passes there or the tree changes. A command whose first
+word is no program on PATH and no builtin or keyword of `sh` (exit 126 or 127,
+no expansion in the word, no leading `PATH=`) records nothing; one that ran and
+then exited 126 or 127 is a failure. Untracked files
+a check creates are its outputs, remembered apart from the records, left out
+of later runs, and forgotten once deleted.
+`--partial` marks a
+run of related checks only and names what CI still runs; the PR's test plan
+carries the level. The record and the fingerprint stay outside `.git`, which
+Codex keeps read-only; adding `.ai-toolkit/` to `info/exclude` is best effort.
+
+The gate has no off switch. A session-wide one is easy to leave on, and v0.3
+told users to start sessions with `SKIP_PR_GATE=1`, so an old name would have
+switched the new gate off unseen (the session-start hook now warns when it is
+still set). When nothing meaningful can run, the user's agreement goes into a
+`--partial` record the PR discloses; a misfire is escaped by opening the PR
+from the user's own terminal, where the hook does not run.
+
+The gate checks that tests ran, not that the change was reviewed: a recorded
+command run is something a hook can check, while whether a review was good
+enough is a judgment, so review stays in the `review` skill. The record is a
+tripwire against forgetting, not proof: it shows what ran, so a command that
+checks nothing is visible in the record. Its known limits:
+
+- it keeps the last 200 runs from the newest 20 commits they started from, so
+  200 further runs, or runs on 20 newer commits, drop a failure;
+- it is a plain file: deleting it or writing it by hand goes unseen;
+- the guard reads the command's text, so `gh` behind a variable, an alias or a
+  function, and pull requests opened by an extension or a connector's tools, go
+  unseen.
+
 ## The git guard
 
 `hooks/lib/git_guard.py` reads a Bash command before it runs and blocks what
