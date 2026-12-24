@@ -224,6 +224,12 @@ def main(argv: list[str]) -> int:
     where = base[:12] if base != verify_record.EMPTY_TREE else "an empty repository"
     pending = f" + {len(before)} uncommitted change(s)" if before else ""
     print(f"verify: {result}, {level}: `{shown}` on {where}{pending}; recorded in {path}", file=sys.stderr)
+    if untracked and stable and exit_code == 0:
+        print(
+            f"verify: this run included untracked file(s): {verify_record.listing(sorted(untracked))}. They are part "
+            "of what was checked: commit them with the change, or remove a scratch file of your own and run this again.",
+            file=sys.stderr,
+        )
     if not stable:
         print("verify: the command changed files while it ran, so this record does not count; run it again", file=sys.stderr)
     return exit_code

@@ -169,6 +169,19 @@ class VerifyGateTests(unittest.TestCase):
             found = verify_record.blob_ids(top, ["a.txt", "b.txt"])
         self.assertEqual({name: verify_record.blob_id(top, name) for name in ("a.txt", "b.txt")}, found)
 
+    def test_a_pass_names_the_untracked_files_it_included(self) -> None:
+        said = "this run included untracked file(s): "
+        self.write("PROJECT.md", "local\n")
+        self.write("app.py", "print('two')\n")
+        self.assertNotIn(said, self.verify("echo x > report.txt").stderr)  # notes, a tracked edit, an output
+        self.write("scratch.txt", "x\n")
+        self.write("new_module.py", "x = 1\n")
+        self.assertIn(said + "new_module.py, scratch.txt.", self.verify("true").stderr)
+        self.assertNotIn(said, self.verify("false").stderr)
+        self.assertNotIn(said, self.verify("echo y >> app.py").stderr)  # its own message says run it again
+        self.commit("app.py", "new_module.py", "scratch.txt")
+        self.assertNotIn(said, self.verify("true").stderr)
+
     def test_a_mode_change_needs_a_run_after_its_commit(self) -> None:
         (self.repo / "app.py").chmod(0o755)
         self.verify("true")
