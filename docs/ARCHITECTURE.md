@@ -75,7 +75,9 @@ word is no program on PATH and no builtin or keyword of `sh` (exit 126 or 127,
 no expansion in the word, no leading `PATH=`) records nothing; one that ran and
 then exited 126 or 127 is a failure. A plain command that names a script or
 pytest file that isn't there (`python3 test_ap.py`) records nothing either: a
-typo would otherwise block the tree until that typo passed. Untracked files
+typo would otherwise block the tree until that typo passed. A command that ends
+in `| tail` or `; echo` is refused, since the shell would report that word's
+exit code and a failure would count as a pass. Untracked files
 a check creates are its outputs, remembered apart from the records, left out
 of later runs, and forgotten once deleted. One that was there before the check
 is part of the tree it ran on, so a scratch file git doesn't ignore blocks the

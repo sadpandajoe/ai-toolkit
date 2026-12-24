@@ -633,6 +633,36 @@ class VerifyGateTests(unittest.TestCase):
         # a quoted compound runs
         self.assertEqual(0, self.verify("cd sub && true").returncode)
 
+    def test_a_command_whose_exit_code_is_not_the_checks_is_refused(self) -> None:
+        self.write("bad.py", "raise SystemExit(1)\n")
+        for command in (
+            "python3 bad.py | tail -5",
+            "cd . && python3 bad.py 2>&1 | tail -20",
+            "python3 bad.py | grep -v noise | head",
+            "python3 bad.py 2>&1 | tee out.log",
+            "(python3 bad.py | cat)",
+            "python3 bad.py; echo \"exit $?\"",
+            "python3 bad.py || true",
+        ):
+            with self.subTest(command=command):
+                result = self.verify(command)
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertIn("would hide a failure", result.stderr)
+                self.assertEqual([], verify_record.load(str(self.repo)))
+        for command in (
+            "echo ok | grep -q ok",
+            "python3 app.py && echo done",
+            "test -z \"$(git ls-files | head -0)\"",
+            "x=$(ls | head -1); python3 app.py",
+            "echo 'a | tail'",
+            "bash -o pipefail -c 'python3 app.py | tail -5'",
+            "python3 app.py | tail -1; exit 0",
+        ):
+            with self.subTest(command=command):
+                result = self.verify(command)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertIn("verify: PASS", result.stderr)
+
     def test_outputs_that_are_gone_are_forgotten(self) -> None:
         self.verify("echo r > report.txt")
         (self.repo / "report.txt").unlink()

@@ -59,6 +59,9 @@ COULD_NOT_START = {126, 127}
 SEPARATORS = set(";&|\n")
 # A first word with one of these is expanded by the shell, so verify cannot say what it ran.
 UNRESOLVED = set("$`~*?[{")
+# Last words whose own exit code replaces the check's: at the end of a pipe, or after `;` or `||`.
+PIPE_ENDS = {"tail", "head", "tee", "cat", "less", "more"}
+ALWAYS_PASS = {"echo", "printf", "true", ":"}
 INTERPRETER = re.compile(r"python[\d.]*|node|ruby|perl|bash|sh|zsh")
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
@@ -122,6 +125,25 @@ def could_not_start(command: list[str], exit_code: int) -> bool:
     if path_set or word.startswith("-") or UNRESOLVED.intersection(word):
         return False
     return "/" in word or not shell_resolves(word)
+
+
+def hides_failure(text: str) -> str | None:
+    """The last program of a compound command when its exit code would stand in for the
+    check's (`pytest | tail -5`, `pytest; echo $?`), so a failure would be recorded as a pass."""
+    lexer = shlex.shlex(text.strip(), posix=False, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        # a run of operators is one word: `);` in `x=$(ls | head -1); pytest`
+        words = [word.strip("()") if set(word) <= set("();<>|&") else word for word in lexer]
+    except ValueError:
+        return None
+    words = [word for word in words if word]
+    ends = [i for i, word in enumerate(words) if word in {"|", ";", "||", "&&", "&"} and i + 1 < len(words)]
+    if not ends or "\n" in text.strip():
+        return None
+    operator, last = words[ends[-1]], words[ends[-1] + 1]
+    hidden = last in PIPE_ENDS if operator == "|" else last in ALWAYS_PASS and operator in {";", "||"}
+    return last if hidden else None
 
 
 def codes_of_a_missing_script(command: list[str]) -> frozenset[int]:
@@ -210,6 +232,13 @@ def main(argv: list[str]) -> int:
         parser.error(
             f"`{first_word(command)}` checks nothing as a program of its own; pass a compound command as "
             'one quoted argument: verify.py -- "cd frontend && npm test"'
+        )
+
+    hidden = hides_failure(command[0]) if len(command) == 1 else None
+    if hidden:
+        parser.error(
+            f"`{hidden}` ends this command, so its exit code would hide a failure of the check. Run the "
+            "check alone; to shorten its output, pipe this script's: verify.py -- pytest 2>&1 | tail -20"
         )
 
     base = verify_record.commit(top) or verify_record.EMPTY_TREE
