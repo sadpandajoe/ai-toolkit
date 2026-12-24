@@ -199,6 +199,8 @@ try:
         line = parse()
 except shell_tokens.DeadlineExceeded:
     line = "unreadable\t"  # too large or complex to read in time: blocks unless the user skips
+except Exception:  # noqa: BLE001 - a parser crash must not read as "no push": the shell below would allow
+    line = "unreadable\t" if shell_tokens.mentions_push(command) else None
 if line:
     print(line)
 PY

@@ -12,6 +12,40 @@
   references are cut, and script output is left to each script's header.
   The incidents, script commands, org-data keys, authorization, validation
   labels, row vocabulary and report formats stay.
+- A PR opens only for a tested tree. `scripts/verify.py -- <command>` runs a
+  check and records the tree it ran on; the git guard blocks `gh pr create`
+  until the newest run of each command on that exact tree passed. Commit in an
+  earlier command: `git commit ... && gh pr create` is blocked. `--partial`
+  records related checks only, with what CI still runs, and the PR's test plan
+  states the level. No override lifts it: when nothing meaningful can run, the
+  user's agreement goes into a `--partial` record. The session-start hook warns
+  when `SKIP_PR_GATE` is still set from v0.3, since it lifts nothing.
+- The git guard catches more honest mistakes: hooks or signing switched off by
+  `HUSKY=0`, `LEFTHOOK=0`, `SKIP=` or `git config`, or by `--no-verify` on a
+  merge or rebase; a force-push after switching to main, to a variable set to
+  main, or with `--mirror`; `git stage`; `gh pr revert`; and `gh api` calls
+  that open, ready or merge a pull request. It no longer blocks a commit
+  message or PR body that quotes a git command in Markdown, and checking a
+  command no longer stages files or runs a program the command names.
+  `tests/guard_commands.json` lists what it blocks, allows and misses;
+  ARCHITECTURE says who it is for.
+- A crash in the pre-push check's parser blocks a push instead of letting it
+  through unchecked.
+- `rules/universal.md`: fix the root cause, not the test; attachment names and
+  private repositories are under the PII rule. The reviewer grades a loosened,
+  skipped or deleted test `[major]` unless the test was wrong.
+- `test-pr` names PR-bound evidence by the PR or a slug, never a ticket ID.
+- Codex: `install.sh` adds a marked hook-trust check to `AGENTS.md`, since
+  untrusted plugin hooks leave a session with no rules and no git guard;
+  `fix-ci` and `test-pr` say what to do when an agent's sandbox refuses the
+  network.
+- The PGM preflight is a script again
+  (`extensions/pgm/skills/pgm/scripts/preflight.py`).
+- `second-opinion.py`'s deep Claude tier moves to `claude-fable-5-2`, and
+  `show-cost.py` prices it. A test holds the Codex agents' model and effort
+  equal to its pins.
+- `superset-local` keeps three worktree failure modes: Node version, a stale
+  `.env.local`, a leaked venv.
 
 ## 0.4.0 — 2026-11-06
 
