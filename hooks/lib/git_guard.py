@@ -970,6 +970,9 @@ def check_hook_variables(action: dict) -> None:
             raise block(f"git {action['subcommand']} with {name}={value} skips the repository's hooks")
 
 
+CONFIG_READS = {"get", "list", "--list", "-l"}
+
+
 def may_hold_hooks(action: dict, path: str) -> bool:
     """Whether `core.hooksPath` set to `path` keeps hooks running: a directory that exists
     (git reads a relative one from the top level), git's own default, or a path the shell expands."""
@@ -981,6 +984,8 @@ def may_hold_hooks(action: dict, path: str) -> bool:
 
 def check_config_write(action: dict) -> None:
     """`git config` that turns the repository's hooks or signing off for later commands."""
+    if CONFIG_READS & set(action.get("args", [])[:1]) or any(arg.startswith("--get") for arg in own_args(action.get("args", []))):
+        return
     words = [arg for arg in own_args(action.get("args", [])) if not arg.startswith("-")]
     if len(words) < 2:
         return
@@ -1389,6 +1394,10 @@ VERIFY_REMEDY_OTHER_BRANCH = (
 )
 VERIFY_REMEDY_NO_BRANCH = "Open the PR from a checkout of that branch, after its check passed there."
 VERIFY_REMEDY_NO_CHECKOUT = "Run `gh pr create` from the repository, after its check passed there."
+VERIFY_REMEDY_COMMIT_FIRST = (
+    "Commit first, run the check if none has passed on that commit, then run `gh pr create` as "
+    "a command of its own."
+)
 VERIFY_REMEDY_NO_COMMIT = "Commit the change first, then run its check through `python3 {script} -- <command>`."
 PR_VERIFY_UNREADABLE = (
     "this command could not be read in full, so the guard cannot rule out a `gh pr create` in it, "
@@ -1441,9 +1450,31 @@ def uncommitted(top: str, target: str) -> list[str]:
     return read[0] if read else []
 
 
+MOVES_HEAD = {"commit", "merge", "rebase", "cherry-pick", "revert", "am", "pull"}
+
+
+def head_moves(argv: list[str], workdir: str) -> tuple[str | None, str | None]:
+    """What a git command does to the commit a later `gh pr create` opens: the subcommand
+    that makes or moves to a commit the guard cannot see yet, and the branch it switches to."""
+    actions = parse_git_actions(argv, workdir)
+    for action in [*actions, *(nested for action in actions for nested in expand_configured_alias(action))]:
+        subcommand, args = action.get("subcommand"), own_args(action.get("args", []))
+        words = [arg for arg in args if not arg.startswith("-")]
+        if subcommand in MOVES_HEAD or (subcommand == "reset" and words and words[0] not in {"HEAD", "@"}):
+            return subcommand, None
+        if subcommand in {"checkout", "switch"}:
+            return None, "@{-1}" if args == ["-"] else branch_switched_to(action)
+    return None, None
+
+
 def check_pr_verified(command: str, cwd: str) -> None:
     """`gh pr create` needs a passing `scripts/verify.py` record on the tree it opens."""
+    moved = switched = None
     for found in shell_tokens.commands(command, cwd):
+        if found.name == "git" and not found.unresolved:
+            moves, branch = head_moves(found.argv, found.workdir or cwd)
+            moved, switched = moved or moves, branch or switched
+            continue
         if found.unreadable:
             raise block(PR_VERIFY_UNREADABLE)
         if found.unresolved:
@@ -1467,7 +1498,10 @@ def check_pr_verified(command: str, cwd: str) -> None:
                 "the guard cannot follow the directory this `gh pr create` runs in, so it "
                 "cannot check which commit it opens. Run it as a plain command from the repository."
             )
-        require_verified(found.workdir, heads)
+        if moved:
+            # the hook runs before the command, so the commit this opens does not exist yet
+            raise refuse(f"`git {moved}` in the same command changes that tree after the guard looked", VERIFY_REMEDY_COMMIT_FIRST)
+        require_verified(found.workdir, heads or ([switched] if switched else []))
 
 
 # A variable the command sets to main or master (`BRANCH=main; git push -f origin "$BRANCH"`).

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "hooks" / "lib"))
@@ -101,6 +102,79 @@ class VerifyGateTests(unittest.TestCase):
         # HEAD is still the base: what was tested is not committed yet
         self.assert_blocked("no recorded check ran on this tree", "tested but not in the commit")
         self.commit("app.py", "new_module.py")
+        self.assertIsNone(self.gate())
+
+    def test_a_commit_made_by_the_same_command_was_never_checked(self) -> None:
+        self.verify("true")
+        self.git("config", "alias.ci", "commit")
+        self.write("app.py", "print('untested')\n")
+        for before in (
+            "git commit -am fix && git push -u origin HEAD",
+            "git commit --amend --no-edit",
+            "git ci -am fix",
+            "cd . && git -c color.ui=false commit -am fix",
+            "git fetch && git merge origin/main",
+            "git rebase main",
+            "git cherry-pick abc123",
+            "git revert --no-edit HEAD",
+            "git pull",
+            "git reset --hard HEAD~1",
+        ):
+            for create in (CREATE, f"{CREATE} --head feature", "gh api repos/o/r/pulls -f title=t -f head=feature -f base=main -F draft=true"):
+                with self.subTest(before=before, create=create):
+                    self.assert_blocked("in the same command", "a command of its own", command=f"{before} && {create}")
+
+    def test_git_commands_that_leave_the_commit_alone_do_not_block(self) -> None:
+        self.verify("true")
+        for command in (
+            f"git push -u origin HEAD && {CREATE}",
+            f"git status --short; git log -1; {CREATE}",
+            f"git fetch origin && {CREATE}",
+            f"git reset --hard && {CREATE}",
+            f"git switch -c renamed && {CREATE}",
+            f"{CREATE} && git commit --allow-empty -m later",
+            f"{CREATE} --title 'fix: git commit hook'",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.gate(command))
+
+    def test_a_branch_the_same_command_switches_to_is_the_one_checked(self) -> None:
+        self.git("switch", "-q", "-c", "other")
+        self.write("app.py", "print('other')\n")
+        self.commit("app.py")
+        self.git("switch", "-q", "feature")
+        self.verify("true")
+        for switch in ("git switch other", "git checkout other", "git switch -"):
+            with self.subTest(switch=switch):
+                self.assert_blocked("checkout of", command=f"{switch} && {CREATE}")
+                self.assertIsNone(self.gate(f"{switch} && {CREATE} --head feature"))
+        self.assertIsNone(self.gate(f"git switch feature && {CREATE}"))
+
+    def test_many_new_files_are_read_in_one_go(self) -> None:
+        names = ["plain.py", "with space.py", "naïve.py", '"quoted".py', "new\nline.py", "cr\r"]
+        for name in names:
+            self.write(name, f"{name}\n")
+        (self.repo / "link").symlink_to("plain.py")
+        top = str(self.repo)
+        with mock.patch.object(verify_record, "git", wraps=verify_record.git) as run:
+            found = verify_record.blob_ids(top, [*names, "link", "gone.py"])
+        self.assertEqual({**{name: verify_record.blob_id(top, name) for name in [*names, "link"]}, "gone.py": None}, found)
+        self.assertEqual(self.git("hash-object", "--", "plain.py").strip(), found["plain.py"])
+        self.assertEqual(1, sum("--stdin-paths" in call.args for call in run.call_args_list))
+
+    def test_a_file_git_cannot_read_does_not_spoil_the_others(self) -> None:
+        self.write("a.txt", "a\n"), self.write("b.txt", "b\n")
+        top, real = str(self.repo), verify_record.git
+        with mock.patch.object(verify_record, "git", lambda cwd, *args, **kw: None if "--stdin-paths" in args else real(cwd, *args, **kw)):
+            found = verify_record.blob_ids(top, ["a.txt", "b.txt"])
+        self.assertEqual({name: verify_record.blob_id(top, name) for name in ("a.txt", "b.txt")}, found)
+
+    def test_a_mode_change_needs_a_run_after_its_commit(self) -> None:
+        (self.repo / "app.py").chmod(0o755)
+        self.verify("true")
+        self.commit("app.py")
+        self.assert_blocked("in the commit but not tested: app.py")
+        self.verify("true")
         self.assertIsNone(self.gate())
 
     def test_a_deletion_is_part_of_the_tree(self) -> None:

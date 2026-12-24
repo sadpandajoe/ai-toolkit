@@ -66,14 +66,18 @@ started from and the blob id of every path the working tree changed
 (`hooks/lib/verify_record.py`). Before `gh pr create`, the git guard compares
 that with `git diff --raw <base> <commit>`, where the commit is HEAD or the
 `--head` branch: a run before the commit counts once the commit holds exactly
-what was tested, and any edit in between does not. The newest run of each
+what was tested, and any edit in between does not. The guard looks before the
+command runs, so `git commit ... && gh pr create` in one command is blocked:
+nothing has checked the commit it would make. The newest run of each
 command on that tree must have passed, so a failed run blocks the tree until
 that same command passes there or the tree changes. A command whose first
 word is no program on PATH and no builtin or keyword of `sh` (exit 126 or 127,
 no expansion in the word, no leading `PATH=`) records nothing; one that ran and
 then exited 126 or 127 is a failure. Untracked files
 a check creates are its outputs, remembered apart from the records, left out
-of later runs, and forgotten once deleted.
+of later runs, and forgotten once deleted. One that was there before the check
+is part of the tree it ran on, so a scratch file git doesn't ignore blocks the
+PR until it is committed, or deleted and the check run again.
 `--partial` marks a
 run of related checks only and names what CI still runs; the PR's test plan
 carries the level. The record stays outside `.git`, which

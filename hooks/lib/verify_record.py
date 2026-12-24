@@ -16,7 +16,8 @@ live in `<top level>/.ai-toolkit/verify.json`, which the git guard keeps out of
 commits. Standard library only: the guard runs it standalone.
 
 Known limits (a tripwire, not proof): a mode-only change (`chmod +x`) is not
-compared, and the record says what ran, not that it was the right check.
+recorded, so it needs a run after its commit, and the record says what ran, not
+that it was the right check.
 """
 
 from __future__ import annotations
@@ -86,6 +87,21 @@ def blob_id(top: str, path: str) -> str | None:
     return out.strip() if out else "unreadable"
 
 
+def blob_ids(top: str, paths: list[str]) -> dict[str, str | None]:
+    """`blob_id` of each path, with one git process for all the plain files."""
+    # `--stdin-paths` takes one name a line, drops a trailing CR and unquotes a leading `"`
+    plain = [
+        path for path in paths
+        if not path.startswith('"') and not {"\n", "\r"} & set(path)
+        and not Path(top, path).is_symlink() and Path(top, path).is_file()
+    ]
+    out = git(top, "hash-object", "--stdin-paths", data=b"".join(os.fsencode(p) + b"\n" for p in plain)) if plain else ""
+    found = dict(zip(plain, (out or "").split()))
+    if len(found) != len(plain):
+        found = {}  # git stops at the first file it cannot read
+    return {path: found[path] if path in found else blob_id(top, path) for path in paths}
+
+
 def _paths(out: str | None) -> list[str]:
     return [path for path in (out or "").split("\0") if path]
 
@@ -96,13 +112,9 @@ def unchanged(top: str, base: str, paths: list[str]) -> set[str]:
     if not paths:
         return set()
     out = git(top, "--literal-pathspecs", "ls-tree", "-r", "-z", base, "--", *paths)
-    same: set[str] = set()
-    for entry in _paths(out):
-        meta, _, path = entry.partition("\t")
-        fields = meta.split()
-        if len(fields) == 3 and blob_id(top, path) == fields[2]:
-            same.add(path)
-    return same
+    entries = [entry.partition("\t") for entry in _paths(out)]
+    stored = {path: meta.split()[2] for meta, _, path in entries if len(meta.split()) == 3}
+    return {path for path, blob in blob_ids(top, list(stored)).items() if blob == stored[path]}
 
 
 def worktree_paths(
@@ -133,7 +145,7 @@ def worktree_changes(
     if read is None:
         return None
     paths, untracked = read
-    return {path: blob_id(top, path) for path in paths}, untracked
+    return blob_ids(top, paths), untracked
 
 
 def tracked(top: str, paths: set[str]) -> set[str]:

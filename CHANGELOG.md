@@ -14,7 +14,8 @@
   labels, row vocabulary and report formats stay.
 - A PR opens only for a tested tree. `scripts/verify.py -- <command>` runs a
   check and records the tree it ran on; the git guard blocks `gh pr create`
-  until the newest run of each command on that exact tree passed. `--partial`
+  until the newest run of each command on that exact tree passed. Commit in an
+  earlier command: `git commit ... && gh pr create` is blocked. `--partial`
   records related checks only, with what CI still runs, and the PR's test plan
   states the level. No override lifts it: when nothing meaningful can run, the
   user's agreement goes into a `--partial` record. The session-start hook warns

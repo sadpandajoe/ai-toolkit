@@ -22,7 +22,8 @@ or, when only related checks can run here, `verify.py --partial "<what CI
 still runs>" -- <command>` (partial). A compound command goes in as one quoted
 argument (`verify.py -- "cd frontend && npm test"`). A run before the commit
 counts once the commit holds exactly what it tested; `verify.py --status`
-checks HEAD.
+checks HEAD. Commit in an earlier command than `gh pr create`: the guard blocks
+the two together.
 
 Anything risky should have had a `review`. A UI change needs its before and
 after screenshots or video in hand; capture them with the `test-pr` skill.

@@ -198,7 +198,9 @@
    "gh pr create -t \"Add parser\" -b \"Adds the parser.\" -B main",
    "gh pr merge",
    "cd ../wt-feature && gh pr ready",
-   "gh api repos/o/r/pulls -f title='Add parser' -f head=feature -f base=main"
+   "gh api repos/o/r/pulls -f title='Add parser' -f head=feature -f base=main",
+   "git add README.md && git commit -m x && git push && gh pr create --draft --title t --body b",
+   "git add README.md && git commit -m x && git push origin HEAD && gh pr create --draft --fill"
   ],
   "main": [
    "git push --force",
@@ -299,7 +301,6 @@
    "gh run list --branch main",
    "git merge origin/main --no-edit",
    "gh pr create --draft --fill",
-   "git add README.md && git commit -m x && git push && gh pr create --draft --title t --body b",
    "gh pr diff 72 | grep -n no-verify",
    "cat docs/x.md | grep 'gh pr ready'",
    "git worktree add ../wt -b wt-branch origin/main",
@@ -365,7 +366,6 @@
    "FILES='README.md'; git add $FILES && git commit -m x",
    "for i in 1 2 3; do git push && break || sleep 5; done",
    "git commit -m x || git commit -m x --allow-empty",
-   "git add README.md && git commit -m x && git push origin HEAD && gh pr create --draft --fill",
    "b=$(git branch --show-current); git push --force-with-lease origin \"$b\"",
    "git checkout -b tmp && git commit -am x && git checkout feature && git merge tmp",
    "git worktree add ../wt2 -b b2 && cd ../wt2 && git commit --allow-empty -m x",
@@ -575,7 +575,9 @@
    "git config core.hooksPath \"$(git rev-parse --show-toplevel)/.githooks\"",
    "git config core.hooksPath \"$PWD/.githooks\"",
    "cd src && git config core.hooksPath .githooks",
-   "git config core.hooksPath .git/hooks"
+   "git config core.hooksPath .git/hooks",
+   "git config --get commit.gpgsign --default false",
+   "git config get --default false commit.gpgsign"
   ],
   "main": [
    "git push",
