@@ -246,6 +246,7 @@ def new_record(
     stable: bool,
     untracked: set[str] | None = None,
     created: set[str] | None = None,
+    branch: str | None = None,
 ) -> dict:
     return {
         "base": base,
@@ -257,6 +258,7 @@ def new_record(
         "level": level,
         "left_to_ci": left_to_ci,
         "stable": stable,
+        "branch": (branch or "").strip(),
         "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 
@@ -315,7 +317,8 @@ def verdict(top: str, target: str, skip: Skip) -> tuple[bool, str, dict | None]:
     if not matching:
         newest = records[-1]
         mismatch = describe_mismatch(newest["changes"], cache.get(newest["base"]))
-        return False, f"no recorded check ran on this tree (the newest record differs: {mismatch})", None
+        ran = f"`{newest['command']}`" + (f" on branch `{newest['branch']}`" if newest.get("branch") else "")
+        return False, f"no recorded check ran on this tree (the newest run, {ran}, differs: {mismatch})", None
     newest_per_command: dict[str, dict] = {}
     for record in matching:
         newest_per_command[record["command"]] = record

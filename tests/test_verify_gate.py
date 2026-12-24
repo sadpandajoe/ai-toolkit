@@ -138,6 +138,38 @@ class VerifyGateTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIsNone(self.gate(command))
 
+    def test_git_that_only_looks_like_it_moves_the_commit_does_not_block(self) -> None:
+        self.write("web/b.py", "x = 1\n")
+        self.commit("web/b.py")
+        self.verify("true")
+        other = self.repo.parent / "other"
+        self.git("init", "-q", str(other))
+        self.git("worktree", "add", "-q", "-b", "side", str(self.repo.parent / "side"))
+        for before in (
+            "git reset app.py",
+            "git reset -- app.py",
+            "git reset HEAD~1 app.py",
+            "cd web && git reset b.py",
+            "git commit --dry-run",
+            "git pull --help",
+            f"git -C {other} commit -m x",
+            f"git -C {other} switch side",
+            f"git -C {self.repo.parent / 'side'} switch -",
+        ):
+            with self.subTest(before=before):
+                self.assertIsNone(self.gate(f"{before} && {CREATE}"))
+        for before in (
+            "git reset HEAD~1",
+            "git reset --hard $BASE",
+            "git rebase --abort",  # leaves the commit the rebase stopped at
+            "git commit -m --dry-run",
+            f"git -C {self.repo.parent / 'side'} commit -m x",  # the branch `--head` may name
+            "git reset --soft $(git merge-base main HEAD)",
+            "git reset $(git merge-base main HEAD)",
+        ):
+            with self.subTest(before=before):
+                self.assert_blocked("in the same command", command=f"{before} && {CREATE}")
+
     def test_a_branch_the_same_command_switches_to_is_the_one_checked(self) -> None:
         self.git("switch", "-q", "-c", "other")
         self.write("app.py", "print('other')\n")
@@ -304,6 +336,21 @@ class VerifyGateTests(unittest.TestCase):
     def test_the_record_stays_out_of_git_status(self) -> None:
         self.verify("true")
         self.assertNotIn(".ai-toolkit", self.git("status", "--porcelain"))
+
+    def test_a_mismatch_says_which_run_and_branch_it_compares_with(self) -> None:
+        self.verify("python3 app.py")
+        self.git("switch", "-q", "-c", "second")
+        self.write("other.py", "x = 1\n")
+        self.commit("other.py")
+        self.assert_blocked("the newest run, `python3 app.py` on branch `feature`, differs: in the commit but not tested: other.py")
+        self.git("switch", "-q", "--detach")
+        self.verify("true")
+        self.write("other.py", "x = 2\n")
+        self.commit("other.py")
+        self.assert_blocked("the newest run, `true`, differs: ")
+
+    def test_a_docs_only_change_has_a_check_that_needs_no_agreement(self) -> None:
+        self.assert_blocked("For a change to docs alone", "`git diff --check <base>...HEAD`")
 
     def test_a_failure_survives_many_later_runs_of_other_commands(self) -> None:
         self.verify("false")
@@ -531,6 +578,34 @@ class VerifyGateTests(unittest.TestCase):
                 self.assertEqual(code, result.returncode)
                 self.assertIn("nothing recorded", result.stderr)
                 self.assertEqual([], verify_record.load(str(self.repo)))
+
+    def test_a_script_name_that_is_not_there_records_nothing(self) -> None:
+        for command in ("python3 test_ap.py", "bash check_ap.sh --fast", "FLAG=1 python3 tests/test_ap.py -v"):
+            with self.subTest(command=command):
+                self.assertIn("nothing recorded", self.verify(command).stderr)
+                self.assertEqual([], verify_record.load(str(self.repo)))
+        self.assertIn("nothing recorded", self.verify("python3", "test_ap.py").stderr)
+        self.verify("true")
+        self.assertIsNone(self.gate())
+
+    def test_a_script_that_was_there_and_failed_is_a_failure(self) -> None:
+        self.write("bad.py", "import os, sys\nos.path.exists(__file__) and os.remove(__file__)\nsys.exit(2)\n")
+        self.assert_recorded_failure("python3 bad.py", 2)  # it removed itself, but it ran
+        self.assert_recorded_failure("python3 -c 'raise SystemExit(2)' gone.py", 2)
+        self.assert_recorded_failure("python3 app.py && python3 gone.py", 2)
+
+    def test_pytest_given_a_file_that_is_not_there_records_nothing(self) -> None:
+        self.write("bin/pytest", "#!/bin/sh\nexit ${PYTEST_EXIT:-4}\n")
+        (self.repo / "bin" / "pytest").chmod(0o755)
+        self.write("tests/test_app.py", "")
+        path = f"{self.repo / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}"
+        for command in ("pytest tests/test_ap.py", "pytest -q tests/test_ap.py::test_one"):
+            with self.subTest(command=command):
+                self.assertIn("nothing recorded", self.verify(command, env={"PATH": path}).stderr)
+        # a conftest that fails to import exits 4 too, and that is a failed check
+        self.assert_recorded_failure("pytest tests/test_app.py", 4, env={"PATH": path})
+        self.assert_recorded_failure("pytest --ignore tests/gone.py tests/test_app.py", 4, env={"PATH": path})
+        self.assert_recorded_failure("pytest tests/test_ap.py", 1, env={"PATH": path, "PYTEST_EXIT": "1"})
 
     @unittest.skipUnless(os.path.exists("/bin/dash"), "needs /bin/dash")
     def test_a_dash_sh_reads_the_same_way(self) -> None:

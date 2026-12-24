@@ -59,6 +59,7 @@ COULD_NOT_START = {126, 127}
 SEPARATORS = set(";&|\n")
 # A first word with one of these is expanded by the shell, so verify cannot say what it ran.
 UNRESOLVED = set("$`~*?[{")
+INTERPRETER = re.compile(r"python[\d.]*|node|ruby|perl|bash|sh|zsh")
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
 
@@ -121,6 +122,35 @@ def could_not_start(command: list[str], exit_code: int) -> bool:
     if path_set or word.startswith("-") or UNRESOLVED.intersection(word):
         return False
     return "/" in word or not shell_resolves(word)
+
+
+def codes_of_a_missing_script(command: list[str]) -> frozenset[int]:
+    """The exit codes that mean nothing was checked, because the command names a script that
+    is not there (`python3 test_ap.py`): a typo, not a failed check. Asked before the run, which
+    may remove files. Only a plain command is read, and only a name with a suffix, since `node
+    build` finds `build.js`. pytest exits 4 for a missing file, and for a broken conftest too."""
+    words = command
+    if len(command) == 1:
+        try:
+            words = [] if SEPARATORS & set(command[0]) else shlex.split(command[0])
+        except ValueError:
+            return frozenset()
+    while words and ASSIGNMENT.match(words[0]):
+        words = words[1:]
+    if len(words) < 2 or any(UNRESOLVED & set(word) for word in words[:2]):
+        return frozenset()
+    program, rest = os.path.basename(words[0]), words[1:]
+    if INTERPRETER.fullmatch(program) and rest[:2] == ["-m", "pytest"]:
+        program, rest = "pytest", rest[2:]
+    if program == "pytest":
+        for before, word in zip(["", *rest], rest):
+            name = word.split("::")[0]
+            if name.endswith(".py") and not name.startswith("-") and not before.startswith("--") and not os.path.exists(name):
+                return frozenset({4})
+    elif INTERPRETER.fullmatch(program) and not rest[0].startswith("-") and os.path.splitext(rest[0])[1]:
+        if not os.path.exists(rest[0]) and shutil.which(rest[0]) is None:
+            return frozenset({1, 2, 127})
+    return frozenset()
 
 
 def exclude_record_directory(top: str) -> None:
@@ -192,6 +222,7 @@ def main(argv: list[str]) -> int:
 
     shown = command[0] if len(command) == 1 else shlex.join(command)
     run = ["sh", "-c", command[0]] if len(command) == 1 else command
+    missing = codes_of_a_missing_script(command)
     try:
         exit_code = subprocess.run(run, check=False).returncode
     except OSError as error:
@@ -199,7 +230,7 @@ def main(argv: list[str]) -> int:
         return 127
     except KeyboardInterrupt:
         exit_code = 130
-    if could_not_start(command, exit_code):
+    if exit_code in missing or could_not_start(command, exit_code):
         # a typo is no failed check: recording it would block the tree until that typo passes
         print(f"verify: {shown} could not start (exit {exit_code}); nothing recorded", file=sys.stderr)
         return exit_code
@@ -216,6 +247,7 @@ def main(argv: list[str]) -> int:
     record = verify_record.new_record(
         base, before, shown, exit_code, level, (args.partial or "").strip(), stable,
         untracked=untracked, created=created - created_tracked,
+        branch=verify_record.git(top, "symbolic-ref", "--quiet", "--short", "HEAD"),
     )
     path = verify_record.append(top, record)
     exclude_record_directory(top)

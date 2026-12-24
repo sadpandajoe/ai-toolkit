@@ -1367,7 +1367,9 @@ PR_VERIFY_BLOCK = "`gh pr create` opens a PR only for a tree a check passed on, 
 VERIFY_REMEDY_RUN = (
     "Run the change's own test or acceptance command through `python3 {script} -- <command>`; "
     "when only related checks can run here, add `--partial \"<what CI still runs>\"`. A command "
-    "that checks nothing is working around the hook. If nothing meaningful can run for this "
+    "that checks nothing is working around the hook. For a change to docs alone, a link, spelling "
+    "or format check or `git diff --check <base>...HEAD`, recorded with `--partial`, is enough. If "
+    "nothing meaningful can run for this "
     "change, stop and ask the user; with their agreement, record the closest real check with `--partial`."
 )
 VERIFY_REMEDY_FAILED = (
@@ -1451,29 +1453,59 @@ def uncommitted(top: str, target: str) -> list[str]:
 
 
 MOVES_HEAD = {"commit", "merge", "rebase", "cherry-pick", "revert", "am", "pull"}
+RESET_MODES = {"--hard", "--soft", "--mixed", "--keep", "--merge"}
 
 
-def head_moves(argv: list[str], workdir: str) -> tuple[str | None, str | None]:
-    """What a git command does to the commit a later `gh pr create` opens: the subcommand
-    that makes or moves to a commit the guard cannot see yet, and the branch it switches to."""
-    actions = parse_git_actions(argv, workdir)
-    for action in [*actions, *(nested for action in actions for nested in expand_configured_alias(action))]:
-        subcommand, args = action.get("subcommand"), own_args(action.get("args", []))
-        words = [arg for arg in args if not arg.startswith("-")]
-        if subcommand in MOVES_HEAD or (subcommand == "reset" and words and words[0] not in {"HEAD", "@"}):
-            return subcommand, None
-        if subcommand in {"checkout", "switch"}:
-            return None, "@{-1}" if args == ["-"] else branch_switched_to(action)
-    return None, None
+def moves_head(action: dict) -> bool:
+    """Whether a git command makes, or moves to, a commit the guard cannot see yet."""
+    subcommand, args = action.get("subcommand"), own_args(action.get("args", []))
+    if args[:1] in (["-h"], ["--help"]) or (subcommand == "commit" and args[:1] == ["--dry-run"]):
+        return False
+    if subcommand != "reset":
+        return subcommand in MOVES_HEAD
+    split = args.index("--") if "--" in args else len(args)
+    words = [arg for arg in args[:split] if not arg.startswith("-")]
+    if not words or args[split + 1 :]:
+        return False  # to HEAD, or of the named files alone
+    if any(re.search(r"[$`]", word) for word in words) or RESET_MODES & set(args):
+        return words[0] not in {"HEAD", "@"}
+    if len(words) > 1 or words[0] in {"HEAD", "@"}:
+        return False
+    is_path = os.path.lexists(os.path.join(action["workdir"] or "", words[0]))
+    return not is_path or git_output(action, ["rev-parse", "--verify", "--quiet", f"{words[0]}^{{commit}}"]) is not None
+
+
+def git_place(action: dict, query: str) -> str | None:
+    """The repository (`--git-common-dir`) or checkout (`--show-toplevel`) an action works in."""
+    out = git_output(action, ["rev-parse", query])
+    return os.path.realpath(os.path.join(action["workdir"] or "", out.rstrip("\n"))) if out else None
+
+
+def head_after(earlier: list[shell_tokens.Command], cwd: str, workdir: str) -> tuple[str | None, str | None]:
+    """What the git commands before a `gh pr create` in `workdir` do to the commit it opens: the
+    subcommand that changes it to one the guard cannot see, and the branch they switch to."""
+    here = new_action(workdir, {}, {})
+    moved = switched = None
+    for command in earlier:
+        actions = parse_git_actions(command.argv, command.workdir or cwd)
+        for action in [*actions, *(nested for action in actions for nested in expand_configured_alias(action))]:
+            if moves_head(action):
+                # any checkout of this repository: `--head` may name the branch it has out
+                if git_place(action, "--git-common-dir") in {None, git_place(here, "--git-common-dir")}:
+                    moved = moved or action["subcommand"]
+            elif action.get("subcommand") in {"checkout", "switch"}:
+                if git_place(action, "--show-toplevel") == git_place(here, "--show-toplevel"):
+                    back = own_args(action.get("args", [])) == ["-"]
+                    switched = "@{-1}" if back else branch_switched_to(action) or switched
+    return moved, switched
 
 
 def check_pr_verified(command: str, cwd: str) -> None:
     """`gh pr create` needs a passing `scripts/verify.py` record on the tree it opens."""
-    moved = switched = None
+    earlier: list[shell_tokens.Command] = []
     for found in shell_tokens.commands(command, cwd):
         if found.name == "git" and not found.unresolved:
-            moves, branch = head_moves(found.argv, found.workdir or cwd)
-            moved, switched = moved or moves, branch or switched
+            earlier.append(found)
             continue
         if found.unreadable:
             raise block(PR_VERIFY_UNREADABLE)
@@ -1498,6 +1530,7 @@ def check_pr_verified(command: str, cwd: str) -> None:
                 "the guard cannot follow the directory this `gh pr create` runs in, so it "
                 "cannot check which commit it opens. Run it as a plain command from the repository."
             )
+        moved, switched = head_after(earlier, cwd, found.workdir)
         if moved:
             # the hook runs before the command, so the commit this opens does not exist yet
             raise refuse(f"`git {moved}` in the same command changes that tree after the guard looked", VERIFY_REMEDY_COMMIT_FIRST)
