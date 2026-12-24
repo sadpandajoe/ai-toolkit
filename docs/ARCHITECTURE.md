@@ -76,7 +76,7 @@ a check creates are its outputs, remembered apart from the records, left out
 of later runs, and forgotten once deleted.
 `--partial` marks a
 run of related checks only and names what CI still runs; the PR's test plan
-carries the level. The record and the fingerprint stay outside `.git`, which
+carries the level. The record stays outside `.git`, which
 Codex keeps read-only; adding `.ai-toolkit/` to `info/exclude` is best effort.
 
 The gate has no off switch. A session-wide one is easy to leave on, and v0.3
@@ -124,8 +124,9 @@ file first. A cleverer disguise is not a reason. The known gaps:
   `curl` or through API calls other than opening, readying and merging a pull
   request.
 
-A command that prints backticks escaped in double quotes, with `gh pr ready` or
-`gh pr merge` between them, is blocked though it is harmless.
+Two harmless commands are blocked: one that prints backticks escaped in double
+quotes with `gh pr ready` or `gh pr merge` between them, and `git config
+core.hooksPath` on a directory the same command creates.
 
 The guard's own git queries only read. They take from the command which
 repository and index to look at and nothing git would run, because a hook sees

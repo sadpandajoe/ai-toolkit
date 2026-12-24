@@ -47,7 +47,7 @@ class GuardCommandTests(unittest.TestCase):
         git(base, "clone", "-q", "remote.git", "main-co")
         cls.checkouts = {"feature": base / "feat", "main": base / "main-co"}
         main = cls.checkouts["main"]
-        for name in ("README.md", "src/app.py", "src/a.py", "docs/guide.md"):
+        for name in ("README.md", "src/app.py", "src/a.py", "docs/guide.md", ".githooks/pre-commit"):
             write(main / name, "x\n")
         git(main, "add", "."), git(main, "commit", "-q", "-m", "init")
         git(main, "push", "-q", "-u", "origin", "HEAD:main")

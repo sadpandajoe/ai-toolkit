@@ -970,16 +970,24 @@ def check_hook_variables(action: dict) -> None:
             raise block(f"git {action['subcommand']} with {name}={value} skips the repository's hooks")
 
 
+def may_hold_hooks(action: dict, path: str) -> bool:
+    """Whether `core.hooksPath` set to `path` keeps hooks running: a directory that exists
+    (git reads a relative one from the top level), git's own default, or a path the shell expands."""
+    if path.startswith("~") or re.search(r"[$`]", path) or path.rstrip("/").endswith(".git/hooks"):
+        return True
+    top = (git_output(action, ["rev-parse", "--show-toplevel"]) or "").rstrip("\n")
+    return bool(path) and any(os.path.isdir(os.path.join(base, path)) for base in (action["workdir"] or "", top))
+
+
 def check_config_write(action: dict) -> None:
-    """`git config` that turns the repository's hooks or signing off for later commands.
-    Pointing `core.hooksPath` at a directory that exists turns hooks on (`.githooks`)."""
+    """`git config` that turns the repository's hooks or signing off for later commands."""
     words = [arg for arg in own_args(action.get("args", [])) if not arg.startswith("-")]
     if len(words) < 2:
         return
     key, value = words[-2].lower(), words[-1]
     if key == "commit.gpgsign" and config_value_false(value):
         raise block("git config commit.gpgsign false turns commit signing off")
-    if key == "core.hookspath" and not (value and os.path.isdir(os.path.join(action["workdir"] or "", value))):
+    if key == "core.hookspath" and not may_hold_hooks(action, value):
         raise block("git config core.hooksPath with no such directory turns the repository's hooks off")
 
 

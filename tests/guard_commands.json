@@ -570,7 +570,12 @@
    "gh api graphql -f query='query { repository(owner:\"o\", name:\"r\") { pullRequest(number:72) { isDraft } } }'",
    "gh run list --branch feature --limit 5",
    "gh issue create --title \"Guard misreads -n\" --body \"git log -n 5 is blocked.\"",
-   "gh repo view --json defaultBranchRef"
+   "gh repo view --json defaultBranchRef",
+   "git config core.hooksPath ~/.githooks",
+   "git config core.hooksPath \"$(git rev-parse --show-toplevel)/.githooks\"",
+   "git config core.hooksPath \"$PWD/.githooks\"",
+   "cd src && git config core.hooksPath .githooks",
+   "git config core.hooksPath .git/hooks"
   ],
   "main": [
    "git push",
@@ -599,7 +604,8 @@
  },
  "known_over_blocks": {
   "feature": [
-   "gh pr comment 3 --body \"use \\`gh pr ready\\` later\""
+   "gh pr comment 3 --body \"use \\`gh pr ready\\` later\"",
+   "mkdir -p .hooks && git config core.hooksPath .hooks"
   ],
   "main": []
  }
