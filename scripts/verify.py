@@ -70,16 +70,14 @@ COULD_NOT_START = {126, 127}
 SEPARATORS = set(";&|\n")
 # A first word with one of these is expanded by the shell, so verify cannot say what it ran.
 UNRESOLVED = set("$`~*?[{")
-# `&&` (a line may end in it), `2>&1` and `>&`, which leave the exit code alone. `&>` is not one: dash reads it as `&`.
-JOINS = re.compile(r"(?<!\\)(?:&&\s*|[<>]&)")
+# `&&`, `2>&1` and `>&`, which leave the exit code alone. `&>` is not one: dash reads it as `&`.
+JOINS = re.compile(r"(?<!\\)(?:&&|[<>]&)")
 # With those gone, every other operator, group, loop, `if`, function and substitution needs one of
 # these characters or words. Quotes are not read, so a quoted one is refused as well.
 SYNTAX = re.compile(r"[|;&()`\n]|(?<!\S)(?:!(?![^\s<>])|coproc\b)")
 SHELL = re.compile(r"(?:.*/)?(?:ba|da|a|k|z)?sh")
 # A shell with no script named, so it reads one from stdin (`docker compose exec -T app bash <<EOF`).
 SHELL_ON_STDIN = re.compile(r"(?:^|[\s/])(?:ba|da|a|k|z)?sh(?:\s+(?:-\S*|pipefail))*$")
-# Programs that run the command they are given; elsewhere a last word `bash` is only an argument.
-RUNNERS = {"env", "timeout", "nice", "nohup", "time", "sudo", "docker", "docker-compose", "podman", "kubectl", "ssh"}
 INTERPRETER = re.compile(r"python[\d.]*|node|ruby|perl|bash|sh|zsh")
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
@@ -166,10 +164,11 @@ def not_only_a_check(command: list[str]) -> str | None:
         if found:
             shown = "a line break" if found[0] == "\n" else f"`{found[0]}`"
             return f"with {shown} in a shell command, a failed check could exit 0"
-    last = JOINS.split(command[0].strip())[-1] if len(command) == 1 else shlex.join(command)
-    program = next((word for word in last.split() if not ASSIGNMENT.match(word)), "")
-    if (SHELL.fullmatch(program) or os.path.basename(program) in RUNNERS) and SHELL_ON_STDIN.search(last):
-        return "a shell that reads its script from stdin exits with the last line's code"
+    if SHELL_ON_STDIN.search(command[0].strip() if len(command) == 1 else shlex.join(command)):
+        return (
+            "a shell that reads its script from stdin exits with the last line's code (if the last word only "
+            "looks like a shell, as in `pytest -k bash`, put another argument after it)"
+        )
     return None
 
 
@@ -177,10 +176,10 @@ REFUSAL = """verify: not run: {reason}.
 Give verify.py only the check: one program, or programs joined by `&&`. The rest goes outside it,
 since the check's own exit code is recorded whatever comes after:
   verify.py -- pytest 2>&1 | tail -20
-  verify.py -- "npm test > log 2>&1"; tail log
+  verify.py -- npm test > /tmp/test.log 2>&1; tail /tmp/test.log
   npm run dev & verify.py -- npx playwright test; kill $!
-A log goes inside the quotes or outside the repository: a file the shell makes first counts as a change.
-Only a `&&` list or a redirection needs quotes round it: verify.py -- pytest -k "not (slow or db)"
+Keep logs out of the repository, where they count as a change to it.
+Only a `&&` list is quoted as a whole; an argument keeps its own quotes: verify.py -- pytest -k "not (slow or db)"
 In a container, name the program, not a shell: verify.py -- docker compose exec -T app pytest"""
 
 
@@ -217,11 +216,8 @@ def run_check(run: list[str]) -> int:
                     reader_gone = True
         return process.wait()
     except KeyboardInterrupt:
-        try:
-            process.wait(timeout=0.25)  # the check got the signal too: let it clean up
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+        process.kill()
+        process.wait()
         raise
 
 
@@ -383,7 +379,7 @@ def main(argv: list[str]) -> int:
     if changed:
         say(
             f"verify: the command changed files while it ran ({verify_record.listing(sorted(changed))}), so this record "
-            "does not count; run it again. A log the shell around verify.py writes belongs outside the repository"
+            "does not count; run it again. If one is a log, delete it and write it outside the repository"
         )
     return exit_code
 

@@ -642,7 +642,8 @@ class VerifyGateTests(unittest.TestCase):
             ["docker", "compose", "exec", "app", "bash", "-c", "c | tail"],
             # a shell that reads a script from stdin
             ["bash"], ["docker compose exec -T app bash"], ["cd x && sh -s"], ["ssh", "host", "bash", "-s"],
-            ["sh", "-"], ["bash", "-euo", "pipefail"], ["env", "A=1", "bash"],
+            ["sh", "-"], ["bash", "-euo", "pipefail"], ["stdbuf", "-oL", "bash"], ["exec bash"],
+            ["c &&\n d"], ["c &&\r\n d"], ["c # x &&\nd"],
         ):
             with self.subTest(command=command):
                 self.assertIsNotNone(verify.not_only_a_check(command))
@@ -655,8 +656,7 @@ class VerifyGateTests(unittest.TestCase):
         for command in (
             ["pytest"], ["cd frontend && npm test"], ["pytest && mypy && ruff check ."], ["FOO=1 pytest -k 'a or b'"],
             ["npm test > log 2>&1"], ["npm test >& log"], ["[[ -f a && -f b ]] && pytest"], ["test $CI != 1 && pytest"],
-            ["pytest # all of it"], ["cd frontend &&\n  npm test"], ["pytest", "-k", "bash"], ["make sh"],
-            ["go", "test", "./internal/bash"], ["cd x && tox -e bash"], ["bash check.sh"], ["bash -c 'cd x && pytest 2>&1'"],
+            ["pytest # all of it"], ["pytest", "-k", "bash", "tests"], ["bash check.sh"], ["bash -c 'cd x && pytest 2>&1'"],
             ["bash", "-lc", "cd x && pytest"], ["bash", "scripts/check.sh", "--fast"], ["pytest", "-k", "not (a or b)"],
             ["python3", "-c", "a; b"], ["grep", "-c", "a|b", "f"], ["docker", "compose", "exec", "-T", "app", "pytest"],
         ):
@@ -697,17 +697,33 @@ class VerifyGateTests(unittest.TestCase):
                 self.assert_blocked("failed (exit 3)")
 
     def test_every_form_the_refusal_suggests_opens_the_pr(self) -> None:
-        # with a check of this repository in place of the example's program
-        examples = re.findall(r"^  (verify\.py -- .*)$", verify.REFUSAL, re.MULTILINE)
-        self.assertEqual(2, len(examples))
-        for example in [*examples, "sleep 30 & verify.py -- npm test; kill $!"]:
+        # with programs that exist here, and a directory of this test for /tmp
+        examples = re.findall(r"^  (.*verify\.py -- .*)$", verify.REFUSAL, re.MULTILINE)
+        self.assertEqual(3, len(examples))
+        for example in examples:
             with self.subTest(example=example):
-                for leftover in (".ai-toolkit/verify.json", "log"):
-                    (self.repo / leftover).unlink(missing_ok=True)
+                (self.repo / ".ai-toolkit" / "verify.json").unlink(missing_ok=True)
                 self.assert_blocked("no check has been recorded")
-                script = re.sub(r"pytest|npm test", "python3 app.py", example.replace("verify.py --", "VERIFY"))
-                self.assertEqual(0, self.outside(script)["exit"])
+                script = re.sub(r"pytest|npm test|npx playwright test", "python3 app.py", example)
+                script = script.replace("npm run dev", "sleep 30").replace("verify.py --", "VERIFY")
+                self.assertEqual(0, self.outside(script.replace("/tmp/", f"{self.temporary.name}/"))["exit"])
                 self.assertIsNone(self.gate())
+
+    def test_a_non_blocking_stdout_gets_the_whole_output(self) -> None:
+        self.write("many.py", "for i in range(60000): print(i)\n")
+        self.commit("many.py")
+        reader, writer = os.pipe()
+        os.set_blocking(writer, False)
+        run = subprocess.Popen(
+            [sys.executable, str(VERIFY), "--", "python3", "many.py"], cwd=self.repo, env=clean_env(),
+            stdout=writer, stderr=subprocess.DEVNULL,
+        )
+        os.close(writer)
+        time.sleep(1)  # the pipe fills up
+        with os.fdopen(reader) as output:
+            self.assertEqual([str(i) for i in range(60000)], output.read().splitlines())
+        self.assertEqual(0, run.wait(timeout=20))
+        self.assertIsNone(self.gate())
 
     def test_a_log_the_outer_shell_writes_is_named(self) -> None:
         script = f"{shlex.quote(sys.executable)} {shlex.quote(str(VERIFY))} -- python3 app.py 2>&1 | tee out.log"
