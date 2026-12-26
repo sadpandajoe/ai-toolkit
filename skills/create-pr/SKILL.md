@@ -20,7 +20,8 @@ has recorded a passing check on the exact tree being opened. Run the change's
 failing or acceptance command through it, `verify.py -- <command>` (strong),
 or, when only related checks can run here, `verify.py --partial "<what CI
 still runs>" -- <command>` (partial). A compound command goes in as one quoted
-argument (`verify.py -- "cd frontend && npm test"`). A run before the commit
+argument (`verify.py -- "cd frontend && npm test"`); pipes, setup and cleanup go
+around it (`verify.py -- pytest 2>&1 | tail -20`). A run before the commit
 counts once the commit holds exactly what it tested; `verify.py --status`
 checks HEAD. Commit in an earlier command than `gh pr create`: the guard blocks
 the two together.

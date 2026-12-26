@@ -10,19 +10,21 @@ to `.ai-toolkit/verify.json` at the repository's top level: the commit it
 started from, the exact uncommitted content it saw, the command, its exit code
 and its level. Exits with the command's exit code.
 
-A single argument runs through `bash -eo pipefail -c`, as GitHub Actions runs a
-`shell: bash` step, so a check that fails before a `|` or `;` fails the run. It
-stops there too: clean up (a server it started) with `trap ... EXIT`. What those
-options do not cover (`check || true`, `check & wait`, `sh -c "check | grep x"`)
-is refused, and a run killed because `head` or `grep -q` closed its pipe records
-nothing.
+COMMAND is the check alone: one program, or one quoted argument that is a
+simple command or several joined by `&&` (`"cd frontend && npm test"`). Those
+exit 0 only when everything that ran did, in every shell, so the exit code is
+the check's. Any other shell syntax in it is refused, since it can turn a
+failure into 0 in more ways than can be listed. It goes outside, where the
+result is already recorded: `verify.py -- pytest 2>&1 | tail -20`.
 
 A program that could not start (exit 126 or 127, and a first word that is no
 program on PATH, no builtin or keyword of bash, with no expansion in it and no
 leading `PATH=`) records nothing, so a typo blocks nothing; a check that ran
 and then exited 126 or 127 (`exit 127`, `exec ...`) is a failure. A shell
 builtin (`cd`, `umask`, ...) checks nothing as the whole command, so it is
-refused: pass a compound as one quoted argument.
+refused: pass a compound as one quoted argument. Below the top level the record
+names the directory (`cd frontend && npm test`), so the same command run in
+another one does not replace it.
 
 Levels:
   strong   (default) the change's own failing or acceptance command passed here;
@@ -40,10 +42,13 @@ import argparse
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "hooks" / "lib"))
@@ -65,28 +70,13 @@ COULD_NOT_START = {126, 127}
 SEPARATORS = set(";&|\n")
 # A first word with one of these is expanded by the shell, so verify cannot say what it ran.
 UNRESOLVED = set("$`~*?[{")
-# How a single quoted argument runs: a failure before a `|` or `;` is the command's failure.
-SHELL = ["bash", "-e", "-o", "pipefail", "-c"]
-# Readers that stop early, which kills the check with SIGPIPE: under pipefail a passing check fails.
-EARLY_READERS = {"head", "less", "more"}
-SHELLS = {"sh", "bash", "dash", "zsh"}
-# Commands that set a check up, test a condition or print. Only their failure may be dropped by
-# `||`, or by `&&` with more to run; any other program might be the check.
-MAY_FAIL = SHELL_ONLY | {
-    "[", "[[", "test", "!", "command", "if", "elif", "while", "until",
-    "rm", "mkdir", "kill", "pkill", "echo", "printf", "date", "sleep", "true", ":",
-}
-# What a check killed for writing to a closed pipe exits with (128 + SIGPIPE).
-PIPE_CLOSED = 141
-HEREDOC = re.compile(r"((?<!<)<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*\n)(?:.*?\n)??[ \t]*\3[ \t]*(?=\n|$)", re.DOTALL)
-# One comment, word (quoted parts included), redirection, operator or bracket of a shell command.
-TOKEN = re.compile(
-    r"""[ \t\r]*(
-        \#[^\n]* | &>>? | \d*[<>]+[&|]? | \|\| | && | \|& | [;&|\n()]
-      | (?: \\. | '[^']*' | "(?:\\.|[^"\\])*" | [^\s;&|()<>'"\\] )+
-    )""",
-    re.VERBOSE | re.DOTALL,
-)
+# `&&`, `2>&1` and `>&`, which leave the exit code alone. `&>` is not one: dash reads it as `&`.
+JOINS = re.compile(r"(?<!\\)(?:&&|[<>]&)")
+# With those gone, every other operator, group, loop, `if`, function and substitution needs one of
+# these characters or words. Quotes are not read, so a quoted one is refused as well.
+SYNTAX = re.compile(r"[|;&()`\n]|(?<!\S)(?:!(?![^\s<>])|coproc\b)")
+SHELL = re.compile(r"(?:.*/)?(?:ba|da|a|k|z)?sh")
+SHELL_ON_STDIN = re.compile(r"(?:^|[\s/])(?:ba|da|a|k|z)?sh(?:\s+-\S+)*$")
 INTERPRETER = re.compile(r"python[\d.]*|node|ruby|perl|bash|sh|zsh")
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
@@ -139,140 +129,96 @@ def could_not_start(command: list[str], exit_code: int) -> bool:
     with an expansion or a leading `PATH=` is one verify cannot look up, and bash resolves
     a keyword or builtin (`exit 127`, `exec ...`) itself. A word with `/` is looked up
     with `which` alone, since `command -v` can find a file that is not executable."""
-    if exit_code not in COULD_NOT_START and not (exit_code == 1 and len(command) == 1):
+    if exit_code not in COULD_NOT_START:
         return False
     word, path_set = leading_words(command)
     if word is None or word in SHELL_ONLY or shutil.which(word) is not None:
         return False
+    if path_set:
+        return False
     if len(command) > 1:
         return True
-    if path_set or word.startswith("-") or UNRESOLVED.intersection(word):
+    if word.startswith("-") or UNRESOLVED.intersection(word):
         return False
-    # bash 3.2 (macOS) with `-e` exits 1, not 126 or 127, for a path it cannot run
-    return "/" in word or (exit_code != 1 and not shell_resolves(word))
+    return "/" in word or not shell_resolves(word)
 
 
-def tokens(text: str) -> list[str] | None:
-    """The words, operators and brackets of a shell command, without comments, heredoc bodies
-    and `$(...)`; None when a quote does not close. Quoted operators stay inside their word."""
-    found: list[str] = []
-    text = HEREDOC.sub(r"\1", text.strip())
-    at = depth = 0  # depth: brackets open inside a `$(...)`
-    while at < len(text):
-        match = TOKEN.match(text, at)
-        if match is None:
-            return None
-        at, token = match.end(), match[1]
-        if depth or (token == "(" and found and found[-1].endswith("$")):
-            depth += (token == "(") - (token == ")")
-        elif not token.startswith("#"):
-            found.append(token)
-    return found
+def shell_texts(command: list[str]) -> list[str]:
+    """What a shell will parse: a single argument, or the script after a shell's `-c`."""
+    if len(command) == 1:
+        return [command[0].strip()]
+    texts = []
+    for at, word in enumerate(command):
+        if SHELL.fullmatch(word):
+            rest = iter(command[at + 1:])
+            if any(re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", flag) for flag in rest):
+                texts.append(next((word for word in rest if not word.startswith("-")), ""))
+    return texts
 
 
-def split(words: list[str], separators: set[str]) -> list[list[str]]:
-    parts: list[list[str]] = [[]]
-    for word in words:
-        if word in separators:
-            parts.append([])
-        else:
-            parts[-1].append(word)
-    return parts
-
-
-def always_fails(words: list[str]) -> bool:
-    return words[:1] == ["false"] or (words[:1] == ["exit"] and words[1:2] != ["0"])
-
-
-def without_failing_groups(words: list[str]) -> list[str]:
-    """`words` with `|| { cat log; exit 1; }` read as `|| false`, and no brackets."""
-    result: list[str] = []
-    at = 0
-    while at < len(words):
-        if words[at] in {"(", "{"} and result[-1:] == ["||"]:
-            end, depth = at, 0
-            while end < len(words):
-                depth += (words[end] in {"(", "{"}) - (words[end] in {")", "}"})
-                if depth == 0:
-                    break
-                end += 1
-            inner = [part for part in split(words[at + 1:end], {";", "\n"}) if part]
-            if inner and always_fails(inner[-1]):
-                result.append("false")
-                at = end + 1
-                continue
-        if words[at] not in {"(", ")", "{", "}"}:
-            result.append(words[at])
-        at += 1
-    return result
-
-
-def program_of(words: list[str]) -> str | None:
-    """The program a simple command starts, past `then`, `do`, `else` and `NAME=value`."""
-    return next((w for w in words if w not in {"then", "do", "else"} and not ASSIGNMENT.match(w)), None)
-
-
-def unquoted(word: str) -> str:
-    try:
-        return "".join(shlex.split(word)) if word[:1] in {"'", '"'} else word
-    except ValueError:
-        return word
-
-
-def hides_failure(command: list[str]) -> str | None:
-    """Why the command could exit 0 after its check failed, or fail after it passed, in a way
-    `bash -eo pipefail` does not prevent; None when nothing of the kind is seen."""
-    words = tokens(command[0]) if len(command) == 1 else command
-    if words is None:
-        return None
-    for at, program in enumerate(words):
-        if os.path.basename(program) not in SHELLS:
-            continue
-        flags = []
-        for flag in words[at + 1:]:
-            if not flag.startswith("-") or (flags and re.fullmatch(r"-[a-z]*c", flags[-1])):
-                break
-            flags.append(flag)
-        if not flags or not re.fullmatch(r"-[a-z]*c", flags[-1]) or at + 1 + len(flags) >= len(words):
-            continue  # no `-c`, or options with a value such as `-eo pipefail`
-        inner = words[at + 1 + len(flags)]
-        inner = unquoted(inner) if len(command) == 1 else inner
-        strict = re.match(r"\s*set\s+-\w*e", inner)
-        if {"|", "|&", "||", ";", "&", "\n"} & set(tokens(inner) or []) and not strict:
-            return f"`{program} {flags[-1]}` drops the exit code of a step that fails; use `bash -eo pipefail -c`"
-    if len(command) > 1:
-        return None
-
-    words = without_failing_groups(words)
-    # `a ||` and a newline is one statement
-    words = [word for i, word in enumerate(words) if word != "\n" or i == 0 or words[i - 1] not in {"|", "|&", "||", "&&"}]
-    while words and words[-1] in {";", "\n"}:
-        words.pop()
-    if words and words[-1] == "&":
-        return "a check in the background has no exit code here"
-    statements = split(words, {";", "&", "\n"})
-    last = statements[-1]
-    if last[:1] == ["wait"] and all(word.startswith("-") for word in last[1:]):
-        return "`wait` without a process id says nothing about each check; `wait` for each id"
-    for statement in statements:
-        parts = split(statement, {"&&", "||"})
-        operators = [word for word in statement if word in {"&&", "||"}]
-        for i, operator in enumerate(operators):
-            if operator == "||" and always_fails(parts[i + 1]):
-                continue
-            if operator == "&&" and statement is last:
-                continue  # its failure is the command's
-            # what `||` catches is any failure to its left; `&&` with more to run drops its own
-            for part in parts[:i + 1] if operator == "||" else [parts[i]]:
-                program = program_of(part)
-                if program is not None and program not in MAY_FAIL:
-                    return f"a failure of `{program}` is dropped by the `{operator}` after it"
-        if statement is not last and statement[:1] == ["[["] and not operators:
-            return "bash 3.2 (macOS) goes on after a `[[ ]]` that fails; use `[ ]`"
-        for pipe, reader in zip(statement, statement[1:]):
-            if pipe in {"|", "|&"} and reader in EARLY_READERS:
-                return f"`{reader}` stops reading early, which can fail a check that passes"
+def not_only_a_check(command: list[str]) -> str | None:
+    """Why the exit code of the command might not be the check's, or None when it is."""
+    for text in shell_texts(command):
+        found = SYNTAX.search(JOINS.sub("  ", text))
+        if found:
+            shown = "a line break" if found[0] == "\n" else f"`{found[0]}`"
+            return f"with {shown} in a shell command, a failed check could exit 0"
+    if SHELL_ON_STDIN.search(command[0].strip() if len(command) == 1 else shlex.join(command)):
+        return "a shell that reads its script from stdin exits with the last line's code"
     return None
+
+
+REFUSAL = """verify: not run: {reason}.
+Give verify.py only the check: one program, or programs joined by `&&`. The rest goes outside it,
+since the check's own exit code is recorded whatever comes after:
+  verify.py -- pytest 2>&1 | tail -20
+  verify.py -- npm test > log 2>&1; tail log
+  npm run dev & verify.py -- npx playwright test; kill $!
+Quote an argument, not the whole command: verify.py -- pytest -k "not (slow or db)"
+In a container, name the program, not a shell: verify.py -- docker compose exec -T app pytest"""
+
+
+def run_check(run: list[str]) -> int:
+    """Run the check and return its exit code. When stdout is a pipe, keep reading after its
+    reader has gone (`| head`, `| grep -q`), which would otherwise fail a check that passes."""
+    if not stat.S_ISFIFO(os.fstat(1).st_mode):
+        return subprocess.run(run, check=False).returncode
+    together = os.path.sameopenfile(1, 2)
+    process = subprocess.Popen(run, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if together else None)
+    source = process.stdout.fileno()
+    reader_gone = False
+    ended = None
+    try:
+        while True:
+            if ended is None and process.poll() is not None:
+                ended = time.monotonic()
+            # a server the check left running may hold the pipe open, or keep writing to it
+            if ended is not None and time.monotonic() - ended > 2:
+                break
+            if not select.select([source], [], [], 0.1 if ended is None else 0)[0]:
+                if ended is not None:
+                    break
+                continue
+            data = os.read(source, 65536)
+            if not data:
+                break
+            while data and not reader_gone:
+                try:
+                    data = data[os.write(1, data):]
+                except BrokenPipeError:
+                    reader_gone = True
+        return process.wait()
+    except KeyboardInterrupt:
+        process.kill()
+        process.wait()
+        raise
+
+
+def say(message: str) -> None:
+    try:
+        print(message, file=sys.stderr, flush=True)
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 2)  # `2>&1 | head`: the record is already written
 
 
 def codes_of_a_missing_script(command: list[str]) -> frozenset[int]:
@@ -363,12 +309,10 @@ def main(argv: list[str]) -> int:
             'one quoted argument: verify.py -- "cd frontend && npm test"'
         )
 
-    hidden = hides_failure(command)
-    if hidden:
-        parser.error(
-            f"the exit code would not be the check's: {hidden}. Run the check alone; to shorten its "
-            "output, pipe this script's: verify.py -- pytest 2>&1 | tail -20"
-        )
+    reason = not_only_a_check(command)
+    if reason:
+        print(REFUSAL.format(reason=reason), file=sys.stderr)
+        return 2
 
     base = verify_record.commit(top) or verify_record.EMPTY_TREE
     known_outputs = verify_record.known_outputs(top)
@@ -378,27 +322,25 @@ def main(argv: list[str]) -> int:
         return 2
     before, untracked = read
 
-    shown = command[0] if len(command) == 1 else shlex.join(command)
-    run = [*SHELL, command[0]] if len(command) == 1 else command
+    shown = command[0].strip() if len(command) == 1 else shlex.join(command)
+    if len(command) == 1:
+        run = ["bash", "-c", command[0]]
+    else:
+        run = ["env", *command] if ASSIGNMENT.match(command[0]) else command
+    prefix = (verify_record.git(os.getcwd(), "rev-parse", "--show-prefix") or "").rstrip("\n").rstrip("/")
+    if prefix:
+        shown = f"cd {shlex.quote(prefix)} && {shown}"
     missing = codes_of_a_missing_script(command)
     try:
-        exit_code = subprocess.run(run, check=False).returncode
+        exit_code = run_check(run)
     except OSError as error:
-        print(f"verify: could not run {shown}: {error}; nothing recorded", file=sys.stderr)
+        say(f"verify: could not run {shown}: {error}; nothing recorded")
         return 127
     except KeyboardInterrupt:
         exit_code = 130
     if exit_code in missing or could_not_start(command, exit_code):
         # a typo is no failed check: recording it would block the tree until that typo passes
-        print(f"verify: {shown} could not start (exit {exit_code}); nothing recorded", file=sys.stderr)
-        return exit_code
-
-    if exit_code == PIPE_CLOSED and len(command) == 1 and "|" in command[0]:
-        print(
-            f"verify: a reader in {shown} (`head`, `grep -q`) closed its pipe early (exit {exit_code}), which "
-            "is neither a pass nor a failure; nothing recorded. Use one that reads it all: `grep ... >/dev/null`",
-            file=sys.stderr,
-        )
+        say(f"verify: {shown} could not start (exit {exit_code}); nothing recorded")
         return exit_code
 
     after = (verify_record.worktree_changes(top, base, is_protected_path, known_outputs) or ({}, set()))[0]
@@ -421,15 +363,14 @@ def main(argv: list[str]) -> int:
     result = "PASS" if exit_code == 0 else f"FAIL (exit {exit_code})"
     where = base[:12] if base != verify_record.EMPTY_TREE else "an empty repository"
     pending = f" + {len(before)} uncommitted change(s)" if before else ""
-    print(f"verify: {result}, {level}: `{shown}` on {where}{pending}; recorded in {path}", file=sys.stderr)
+    say(f"verify: {result}, {level}: `{shown}` on {where}{pending}; recorded in {path}")
     if untracked and stable and exit_code == 0:
-        print(
+        say(
             f"verify: this run included untracked file(s): {verify_record.listing(sorted(untracked))}. They are part "
-            "of what was checked: commit them with the change, or remove a scratch file of your own and run this again.",
-            file=sys.stderr,
+            "of what was checked: commit them with the change, or remove a scratch file of your own and run this again."
         )
     if not stable:
-        print("verify: the command changed files while it ran, so this record does not count; run it again", file=sys.stderr)
+        say("verify: the command changed files while it ran, so this record does not count; run it again")
     return exit_code
 
 

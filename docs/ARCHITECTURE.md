@@ -75,21 +75,19 @@ word is no program on PATH and no builtin or keyword of bash (exit 126 or 127,
 no expansion in the word, no leading `PATH=`) records nothing; one that ran and
 then exited 126 or 127 is a failure. A plain command that names a script or
 pytest file that isn't there (`python3 test_ap.py`) records nothing either: a
-typo would otherwise block the tree until that typo passed. A quoted command
-runs through `bash -eo pipefail -c`, as GitHub Actions runs a `shell: bash`
-step, so `pytest | grep failed` and `pytest > log; grep failed log` fail when
-pytest does. It stops at the failure, so a check that starts a server stops it
-with `trap ... EXIT`. What those options don't cover is refused: `|| true` after
-anything but a setup command such as `rm` or `[ ... ]`, a background job with a
-bare `wait`, a nested `sh -c "pytest | cat"`. A run killed because `head` or
-`grep -q` closed its pipe records nothing. A check
-that swallows its own failure (inside a script, with `if`, `set +e` or
-`echo "$(...)"`) is still believed. Untracked files
+typo would otherwise block the tree until that typo passed. The command is the
+check alone: one program, or one quoted argument of simple commands joined by
+`&&`, which exits 0 only when everything that ran did. Other shell syntax in it
+is refused. Three rules that tried to spot when `|`, `;` or `||` hides a failure
+each missed ordinary commands, so don't add a fourth: pipes, setup and cleanup
+go around `verify.py`, which has recorded the check's own exit code by then. A
+check that swallows its own failure (inside a script, an npm target) is still
+believed. The record names the directory below the top level, so `npm test` in
+`backend` doesn't replace one that failed in `frontend`. Untracked files
 a check creates are its outputs, remembered apart from the records, left out
 of later runs, and forgotten once deleted. One that was there before the check
 is part of the tree it ran on, so a scratch file git doesn't ignore blocks the
-PR until it is committed, or deleted and the check run again.
-`--partial` marks a
+PR until it is committed, or deleted and the check run again. `--partial` marks a
 run of related checks only and names what CI still runs; the PR's test plan
 carries the level. The record stays outside `.git`, which
 Codex keeps read-only; adding `.ai-toolkit/` to `info/exclude` is best effort.

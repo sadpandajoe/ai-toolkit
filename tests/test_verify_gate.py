@@ -3,12 +3,16 @@ the exact tree it opens (hooks/lib/verify_record.py, git_guard.check_pr_verified
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 from pathlib import Path
+import shlex
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -16,6 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "hooks" / "lib"))
 import git_guard  # noqa: E402
 import verify_record  # noqa: E402
+
+sys.path[0] = str(ROOT / "scripts")
+import verify  # noqa: E402
 
 sys.path.pop(0)
 
@@ -298,7 +305,7 @@ class VerifyGateTests(unittest.TestCase):
         self.assertIsNone(self.gate())
 
     def test_a_file_an_earlier_check_left_behind_cannot_hide_a_newer_failure(self) -> None:
-        check = "touch .coverage; [ -z \"$FAIL\" ]"
+        check = "touch .coverage && [ -z \"$FAIL\" ]"
         self.assertEqual(0, self.verify(check).returncode)
         self.assertIsNone(self.gate())
         # the same command fails on the same commit, next to the file its first run left
@@ -516,7 +523,7 @@ class VerifyGateTests(unittest.TestCase):
 
     def test_a_check_that_ran_and_exited_127_is_a_failure(self) -> None:
         # it ran (and wrote its report) before a later step was missing: that is a failure
-        self.assertEqual(127, self.verify("echo r > report.txt; exit 127").returncode)
+        self.assertEqual(127, self.verify("echo r > report.txt && exit 127").returncode)
         self.verify("true")
         self.assert_blocked("failed (exit 127)")
         self.assertIn("report.txt", verify_record.known_outputs(str(self.repo)))
@@ -532,9 +539,7 @@ class VerifyGateTests(unittest.TestCase):
     def test_a_first_word_the_shell_resolves_is_a_check_that_ran(self) -> None:
         for command in (
             "exit 127",
-            "if true; then exit 127; fi",
             "exec sh -c 'exit 127'",
-            "{ exit 127; }",
             "${AITK_UNSET_FOR_TEST:-sh} -c 'exit 127'",
         ):
             with self.subTest(command=command):
@@ -575,7 +580,7 @@ class VerifyGateTests(unittest.TestCase):
         for command, code in (("./missing.sh", 127), ("./check.sh", 126)):
             with self.subTest(command=command):
                 result = self.verify(command)
-                self.assertIn(result.returncode, (code, 1))  # 1: bash 3.2 (macOS) with -e
+                self.assertEqual(code, result.returncode)
                 self.assertIn("nothing recorded", result.stderr)
                 self.assertEqual([], verify_record.load(str(self.repo)))
 
@@ -591,7 +596,8 @@ class VerifyGateTests(unittest.TestCase):
     def test_a_script_that_was_there_and_failed_is_a_failure(self) -> None:
         self.write("bad.py", "import os, sys\nos.path.exists(__file__) and os.remove(__file__)\nsys.exit(2)\n")
         self.assert_recorded_failure("python3 bad.py", 2)  # it removed itself, but it ran
-        self.assert_recorded_failure("python3 -c 'raise SystemExit(2)' gone.py", 2)
+        self.assertEqual(2, self.verify("python3", "-c", "raise SystemExit(2)", "gone.py").returncode)
+        self.assertEqual(2, len(verify_record.load(str(self.repo))))
         self.assert_recorded_failure("python3 app.py && python3 gone.py", 2)
 
     def test_pytest_given_a_file_that_is_not_there_records_nothing(self) -> None:
@@ -618,36 +624,117 @@ class VerifyGateTests(unittest.TestCase):
         # a quoted compound runs
         self.assertEqual(0, self.verify("cd sub && true").returncode)
 
-    def test_a_failure_before_a_pipe_or_semicolon_is_recorded_as_a_failure(self) -> None:
-        self.write("bad.py", "print('1 failed')\nraise SystemExit(3)\n")
+    def test_a_command_whose_exit_code_may_not_be_the_checks_is_refused(self) -> None:
         for command in (
-            "python3 bad.py 2>&1 | grep failed",
-            "python3 bad.py | sed 's/failed/x/'",
-            "python3 bad.py | awk '{print $1}'",
-            "python3 bad.py | tail -5",
-            "cd . && python3 bad.py 2>&1 | tail -20",
-            "python3 bad.py 2>&1 | tee out.log",
-            "(python3 bad.py | cat)",
-            "python3 bad.py > out.log 2>&1; grep failed out.log",
-            "python3 bad.py; echo \"exit $?\"",
-            "python3 bad.py; exit 0",
-            "python3 bad.py\necho done",
-            "python3 bad.py || exit $?",
-            "python3 bad.py || (echo oops; exit 3)",
+            # one per construct the rule names
+            ["c | tail"], ["c; echo done"], ["c || true"], ["c &"], ["c &> log"], ["(c)"], ["echo `c`"],
+            ["echo $(c)"], ["c\necho done"], ["! c"], ["true && ! c"], ["!<f c"], ["coproc c"], ["a \\&& b"], ["a \\>& b"],
+            ["echo 'a | b'"],
+            # what three earlier rules let through
+            ["c 2>&1 | grep failed"], ["c > log 2>&1; grep failed log"], ["c; exit 0"], ["c || true; d"],
+            ["{ c; } || true"], ["( c; ) || echo failed"], ["echo x | c || true"], ["out=$(c) || true; echo x"],
+            ["c || { echo failed; exit $?; }"], ["bash -eo pipefail -c 'c || true; d'"],
+            ["[[ -f a && -f b ]]; c"], ["c & d & wait"], ["c && d; echo done"],
+            # a shell inside the arguments
+            ["bash", "-lc", "c | tail"], ["bash", "-eo", "pipefail", "-c", "c || true"], ["bash", "-ceu", "c; d"],
+            ["bash", "-c", "--", "c; d"], ["env", "/bin/sh", "-c", "c; d"],
+            ["docker", "compose", "exec", "app", "bash", "-c", "c | tail"],
+            # a shell that reads a script from stdin
+            ["bash"], ["docker compose exec -T app bash"], ["cd x && sh -s"], ["ssh", "host", "bash", "-s"],
         ):
             with self.subTest(command=command):
+                self.assertIsNotNone(verify.not_only_a_check(command))
+        result = self.verify("python3 app.py | tail -5")
+        self.assertEqual((2, ""), (result.returncode, result.stdout))
+        self.assertIn("verify.py -- pytest 2>&1 | tail -20", result.stderr)
+        self.assertEqual([], verify_record.load(str(self.repo)))
+
+    def test_a_check_alone_is_accepted(self) -> None:
+        for command in (
+            ["pytest"], ["cd frontend && npm test"], ["pytest && mypy && ruff check ."], ["FOO=1 pytest -k 'a or b'"],
+            ["npm test > log 2>&1"], ["npm test >& log"], ["[[ -f a && -f b ]] && pytest"], ["test $CI != 1 && pytest"],
+            ["pytest # all of it"], ["bash check.sh"], ["bash -c 'cd x && pytest 2>&1'"],
+            ["bash", "-lc", "cd x && pytest"], ["bash", "scripts/check.sh", "--fast"], ["pytest", "-k", "not (a or b)"],
+            ["python3", "-c", "a; b"], ["grep", "-c", "a|b", "f"], ["docker", "compose", "exec", "-T", "app", "pytest"],
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(verify.not_only_a_check(command))
+
+    def test_a_list_passes_only_when_every_check_in_it_does(self) -> None:
+        self.write("ok.sh", "exit 0\n")
+        self.write("no.sh", "exit 3\n")
+        for length in (1, 2, 3):
+            for scripts in itertools.product(("ok.sh", "no.sh"), repeat=length):
+                text = " && ".join(f"sh {script}" for script in scripts)
+                for command in ([text], ["bash", "-c", text], ["sh", "-c", text]):
+                    with self.subTest(command=command):
+                        passed = "no.sh" not in scripts
+                        self.assertEqual(0 if passed else 3, self.verify(*command).returncode)
+                        self.assertEqual(0 if passed else 3, verify_record.load(str(self.repo))[-1]["exit"])
+
+    def outside(self, script: str) -> dict:
+        """The newest record after a shell runs `script`, with `VERIFY` for `verify.py --`."""
+        script = script.replace("VERIFY", f"{shlex.quote(sys.executable)} {shlex.quote(str(VERIFY))} --")
+        subprocess.run(["bash", "-c", script], cwd=self.repo, env=clean_env(), capture_output=True, timeout=60, check=False)
+        return verify_record.load(str(self.repo))[-1]
+
+    def test_shell_around_verify_cannot_change_what_it_records(self) -> None:
+        self.write("bad.py", "print('1 failed')\nraise SystemExit(3)\n")
+        for script in (
+            "VERIFY python3 bad.py 2>&1 | tail -5",
+            "VERIFY python3 bad.py | grep failed",
+            "VERIFY python3 bad.py; echo done",
+            "VERIFY python3 bad.py || true",
+            "VERIFY python3 bad.py > out.log 2>&1; tail out.log",
+            "sleep 30 & VERIFY python3 bad.py; kill $!",
+        ):
+            with self.subTest(script=script):
                 (self.repo / ".ai-toolkit" / "verify.json").unlink(missing_ok=True)
-                self.assert_recorded_failure(command, 3)
+                self.assertEqual(3, self.outside(script)["exit"])
                 self.assert_blocked("failed (exit 3)")
 
-    def test_a_check_whose_reader_closed_the_pipe_records_nothing(self) -> None:
-        for command in ("seq 1 200000 | grep -q 5", "x=$(seq 1 200000 | head -1); python3 app.py"):
+    def test_a_reader_that_stops_early_does_not_change_the_result(self) -> None:
+        self.write("many.py", "import sys\nfor i in range(200000): print(i)\nsys.exit(int(sys.argv[1]))\n")
+        for reader in ("| head -1", "2>&1 | head -1", "| grep -q 5", "2>&1 | tail -1"):
+            for check, code in (("seq 1 200000", 0), ("python3 many.py 0", 0), ("python3 many.py 4", 4)):
+                with self.subTest(check=check, reader=reader):
+                    self.assertEqual(code, self.outside(f"VERIFY {check} {reader}")["exit"])
+
+    def test_output_reaches_the_reader_whole_and_in_order(self) -> None:
+        self.write("mix.py", "import sys\nfor i in range(20000): print(i, file=[sys.stdout, sys.stderr][i % 2], flush=True)\n")
+        run = subprocess.run(
+            [sys.executable, str(VERIFY), "--", "python3", "mix.py"], cwd=self.repo, env=clean_env(),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True,
+        )
+        self.assertEqual([str(i) for i in range(20000)], run.stdout.splitlines()[:20000])
+
+    def test_a_server_the_check_leaves_running_does_not_hang_it(self) -> None:
+        self.write("serve.py", "import subprocess\nprint(subprocess.Popen(['sleep', '30']).pid)\n")
+        started = time.monotonic()
+        result = subprocess.run(  # one pipe for both: the server would hold this test's own stderr open
+            [sys.executable, str(VERIFY), "--", "python3", "serve.py"], cwd=self.repo, env=clean_env(),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
+        )
+        self.addCleanup(os.kill, int(result.stdout.split()[0]), signal.SIGTERM)
+        self.assertEqual(0, result.returncode)
+        self.assertLess(time.monotonic() - started, 15)
+
+    def test_the_same_command_in_another_directory_is_another_check(self) -> None:
+        self.write("front/t.py", "raise SystemExit(1)\n")
+        self.write("back/t.py", "print('ok')\n")
+        self.commit("front", "back")
+        self.verify("python3", "t.py", cwd=self.repo / "front")
+        self.verify("python3", "t.py", cwd=self.repo / "back")
+        self.assert_blocked("cd front && python3 t.py")
+        # the quoted form from the top level is the same check
+        self.verify("cd back && python3 t.py")
+        self.assertEqual(2, len({r["command"] for r in verify_record.load(str(self.repo))}))
+
+    def test_an_assignment_in_front_reaches_the_program_in_either_form(self) -> None:
+        self.write("env.py", "import os\nraise SystemExit(int(os.environ['CODE']))\n")
+        for command in (["CODE=5 python3 env.py"], ["CODE=5", "python3", "env.py"]):
             with self.subTest(command=command):
-                result = self.verify(command)
-                self.assertIn("closed its pipe early", result.stderr)
-                self.assertEqual([], verify_record.load(str(self.repo)))
-        # a plain command that exits 141 by itself ran and failed
-        self.assert_recorded_failure("exit 141", 141)
+                self.assertEqual(5, self.verify(*command).returncode)
 
     def test_checks_that_run_in_parallel_keep_every_record(self) -> None:
         commands = [f"exit {code}" for code in range(12)]
@@ -660,67 +747,6 @@ class VerifyGateTests(unittest.TestCase):
         ]
         self.assertEqual(list(range(12)), [run.wait(timeout=60) for run in runs])
         self.assertEqual(sorted(commands), sorted(r["command"] for r in verify_record.load(str(self.repo))))
-
-    def test_a_compound_command_that_passes_is_a_pass(self) -> None:
-        for command in (
-            "echo ok | grep -q ok",
-            "python3 app.py | tail -5",
-            "python3 app.py > out.log 2>&1; grep one out.log",
-            "python3 app.py; echo \"exit $?\"",
-            "python3 app.py && echo done",
-            "cd . && python3 app.py; echo done",
-            "[ -f no-such-file ] && echo there; python3 app.py",
-            "rm no-such-file 2>/dev/null || true; python3 app.py",
-            "test -z \"$(git ls-files | head -0)\"",
-            "x=$(ls | head -1); python3 app.py",
-            "echo 'a | head' \"b || true\"",
-            "bash -eo pipefail -c 'python3 app.py | tail -5'",
-            "bash -c 'cd . && python3 app.py 2>&1'",
-            "python3 app.py | tail -1; exit 0",
-            "if test -f no-such-file; then false; fi; python3 app.py",
-            "if [ -d . ]; then cd . && python3 app.py; fi; python3 app.py",
-            "echo '== unit ==' && python3 app.py; echo '== lint ==' && python3 app.py",
-            "[ -d . ] || python3 bad.py && python3 app.py",
-            "python3 app.py && echo PASS || { echo FAIL; exit 1; }",
-            "python3 app.py # || true",
-            "python3 - <<'EOF'\nprint(\"don't || true; a && b\")\nEOF",
-        ):
-            with self.subTest(command=command):
-                result = self.verify(command)
-                self.assertEqual(0, result.returncode, result.stderr)
-                self.assertIn("verify: PASS", result.stderr)
-
-    def test_a_command_whose_exit_code_is_not_the_checks_is_refused(self) -> None:
-        self.write("bad.py", "raise SystemExit(1)\n")
-        for command in (
-            ["python3 bad.py || true"],
-            ["python3 bad.py || exit 0"],
-            ["python3 bad.py > out.log 2>&1 || cat out.log"],
-            ["python3 bad.py ||\n  echo failed"],
-            ["{ python3 bad.py || true; }"],
-            ["python3 bad.py > out.log || true; grep failed out.log"],
-            ["python3 bad.py || true; python3 app.py"],
-            ["python3 bad.py > out.log 2>&1 || tail -50 out.log; python3 app.py"],
-            ["cd . && python3 bad.py || echo FAILED; python3 app.py"],
-            ["python3 bad.py || true; exit"],
-            ["python3 bad.py || true  # don't care"],
-            ["[[ -f no-such-file ]]; python3 app.py"],
-            ["python3 bad.py & python3 app.py & wait -n"],
-            ["bash", "-l", "-c", "python3 bad.py | cat"],
-            ["sh -c 'set -x; python3 bad.py | cat'"],
-            ["python3 bad.py && python3 app.py; echo done"],
-            ["python3 bad.py &"],
-            ["python3 bad.py & python3 app.py & wait"],
-            ["python3 app.py | head -5"],
-            ["bash -c 'python3 bad.py | grep -c x'"],
-            ["bash", "-lc", "python3 bad.py | cat"],
-            ["env", "sh", "-c", "python3 bad.py; echo done"],
-        ):
-            with self.subTest(command=command):
-                result = self.verify(*command)
-                self.assertEqual(2, result.returncode, result.stderr)
-                self.assertIn("the exit code would not be the check's", result.stderr)
-                self.assertEqual([], verify_record.load(str(self.repo)))
 
     def test_outputs_that_are_gone_are_forgotten(self) -> None:
         self.verify("echo r > report.txt")
