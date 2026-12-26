@@ -70,13 +70,16 @@ COULD_NOT_START = {126, 127}
 SEPARATORS = set(";&|\n")
 # A first word with one of these is expanded by the shell, so verify cannot say what it ran.
 UNRESOLVED = set("$`~*?[{")
-# `&&`, `2>&1` and `>&`, which leave the exit code alone. `&>` is not one: dash reads it as `&`.
-JOINS = re.compile(r"(?<!\\)(?:&&|[<>]&)")
+# `&&` (a line may end in it), `2>&1` and `>&`, which leave the exit code alone. `&>` is not one: dash reads it as `&`.
+JOINS = re.compile(r"(?<!\\)(?:&&\s*|[<>]&)")
 # With those gone, every other operator, group, loop, `if`, function and substitution needs one of
 # these characters or words. Quotes are not read, so a quoted one is refused as well.
 SYNTAX = re.compile(r"[|;&()`\n]|(?<!\S)(?:!(?![^\s<>])|coproc\b)")
 SHELL = re.compile(r"(?:.*/)?(?:ba|da|a|k|z)?sh")
-SHELL_ON_STDIN = re.compile(r"(?:^|[\s/])(?:ba|da|a|k|z)?sh(?:\s+-\S+)*$")
+# A shell with no script named, so it reads one from stdin (`docker compose exec -T app bash <<EOF`).
+SHELL_ON_STDIN = re.compile(r"(?:^|[\s/])(?:ba|da|a|k|z)?sh(?:\s+(?:-\S*|pipefail))*$")
+# Programs that run the command they are given; elsewhere a last word `bash` is only an argument.
+RUNNERS = {"env", "timeout", "nice", "nohup", "time", "sudo", "docker", "docker-compose", "podman", "kubectl", "ssh"}
 INTERPRETER = re.compile(r"python[\d.]*|node|ruby|perl|bash|sh|zsh")
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
@@ -152,7 +155,7 @@ def shell_texts(command: list[str]) -> list[str]:
         if SHELL.fullmatch(word):
             rest = iter(command[at + 1:])
             if any(re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", flag) for flag in rest):
-                texts.append(next((word for word in rest if not word.startswith("-")), ""))
+                texts.append(next((word for word in rest if not word.startswith("-")), "").strip())
     return texts
 
 
@@ -163,7 +166,9 @@ def not_only_a_check(command: list[str]) -> str | None:
         if found:
             shown = "a line break" if found[0] == "\n" else f"`{found[0]}`"
             return f"with {shown} in a shell command, a failed check could exit 0"
-    if SHELL_ON_STDIN.search(command[0].strip() if len(command) == 1 else shlex.join(command)):
+    last = JOINS.split(command[0].strip())[-1] if len(command) == 1 else shlex.join(command)
+    program = next((word for word in last.split() if not ASSIGNMENT.match(word)), "")
+    if (SHELL.fullmatch(program) or os.path.basename(program) in RUNNERS) and SHELL_ON_STDIN.search(last):
         return "a shell that reads its script from stdin exits with the last line's code"
     return None
 
@@ -172,9 +177,10 @@ REFUSAL = """verify: not run: {reason}.
 Give verify.py only the check: one program, or programs joined by `&&`. The rest goes outside it,
 since the check's own exit code is recorded whatever comes after:
   verify.py -- pytest 2>&1 | tail -20
-  verify.py -- npm test > log 2>&1; tail log
+  verify.py -- "npm test > log 2>&1"; tail log
   npm run dev & verify.py -- npx playwright test; kill $!
-Quote an argument, not the whole command: verify.py -- pytest -k "not (slow or db)"
+A log goes inside the quotes or outside the repository: a file the shell makes first counts as a change.
+Only a `&&` list or a redirection needs quotes round it: verify.py -- pytest -k "not (slow or db)"
 In a container, name the program, not a shell: verify.py -- docker compose exec -T app pytest"""
 
 
@@ -205,12 +211,17 @@ def run_check(run: list[str]) -> int:
             while data and not reader_gone:
                 try:
                     data = data[os.write(1, data):]
+                except BlockingIOError:  # a parent such as Node may hand over a non-blocking pipe
+                    select.select([], [1], [])
                 except BrokenPipeError:
                     reader_gone = True
         return process.wait()
     except KeyboardInterrupt:
-        process.kill()
-        process.wait()
+        try:
+            process.wait(timeout=0.25)  # the check got the signal too: let it clean up
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
         raise
 
 
@@ -350,10 +361,10 @@ def main(argv: list[str]) -> int:
     created = set(after) - set(before)
     created_tracked = verify_record.tracked(top, created)
     # a path gone from `after` matches its base again: the run restored or reverted it
-    stable = all(path in after and after[path] == blob for path, blob in before.items()) and not created_tracked
+    changed = [path for path, blob in before.items() if path not in after or after[path] != blob] + list(created_tracked)
     level = "partial" if args.partial else "strong"
     record = verify_record.new_record(
-        base, before, shown, exit_code, level, (args.partial or "").strip(), stable,
+        base, before, shown, exit_code, level, (args.partial or "").strip(), not changed,
         untracked=untracked, created=created - created_tracked,
         branch=verify_record.git(top, "symbolic-ref", "--quiet", "--short", "HEAD"),
     )
@@ -364,13 +375,16 @@ def main(argv: list[str]) -> int:
     where = base[:12] if base != verify_record.EMPTY_TREE else "an empty repository"
     pending = f" + {len(before)} uncommitted change(s)" if before else ""
     say(f"verify: {result}, {level}: `{shown}` on {where}{pending}; recorded in {path}")
-    if untracked and stable and exit_code == 0:
+    if untracked and not changed and exit_code == 0:
         say(
             f"verify: this run included untracked file(s): {verify_record.listing(sorted(untracked))}. They are part "
             "of what was checked: commit them with the change, or remove a scratch file of your own and run this again."
         )
-    if not stable:
-        say("verify: the command changed files while it ran, so this record does not count; run it again")
+    if changed:
+        say(
+            f"verify: the command changed files while it ran ({verify_record.listing(sorted(changed))}), so this record "
+            "does not count; run it again. A log the shell around verify.py writes belongs outside the repository"
+        )
     return exit_code
 
 

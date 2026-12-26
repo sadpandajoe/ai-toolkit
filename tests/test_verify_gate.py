@@ -7,6 +7,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import signal
 import subprocess
@@ -641,6 +642,7 @@ class VerifyGateTests(unittest.TestCase):
             ["docker", "compose", "exec", "app", "bash", "-c", "c | tail"],
             # a shell that reads a script from stdin
             ["bash"], ["docker compose exec -T app bash"], ["cd x && sh -s"], ["ssh", "host", "bash", "-s"],
+            ["sh", "-"], ["bash", "-euo", "pipefail"], ["env", "A=1", "bash"],
         ):
             with self.subTest(command=command):
                 self.assertIsNotNone(verify.not_only_a_check(command))
@@ -653,7 +655,8 @@ class VerifyGateTests(unittest.TestCase):
         for command in (
             ["pytest"], ["cd frontend && npm test"], ["pytest && mypy && ruff check ."], ["FOO=1 pytest -k 'a or b'"],
             ["npm test > log 2>&1"], ["npm test >& log"], ["[[ -f a && -f b ]] && pytest"], ["test $CI != 1 && pytest"],
-            ["pytest # all of it"], ["bash check.sh"], ["bash -c 'cd x && pytest 2>&1'"],
+            ["pytest # all of it"], ["cd frontend &&\n  npm test"], ["pytest", "-k", "bash"], ["make sh"],
+            ["go", "test", "./internal/bash"], ["cd x && tox -e bash"], ["bash check.sh"], ["bash -c 'cd x && pytest 2>&1'"],
             ["bash", "-lc", "cd x && pytest"], ["bash", "scripts/check.sh", "--fast"], ["pytest", "-k", "not (a or b)"],
             ["python3", "-c", "a; b"], ["grep", "-c", "a|b", "f"], ["docker", "compose", "exec", "-T", "app", "pytest"],
         ):
@@ -693,11 +696,52 @@ class VerifyGateTests(unittest.TestCase):
                 self.assertEqual(3, self.outside(script)["exit"])
                 self.assert_blocked("failed (exit 3)")
 
+    def test_every_form_the_refusal_suggests_opens_the_pr(self) -> None:
+        # with a check of this repository in place of the example's program
+        examples = re.findall(r"^  (verify\.py -- .*)$", verify.REFUSAL, re.MULTILINE)
+        self.assertEqual(2, len(examples))
+        for example in [*examples, "sleep 30 & verify.py -- npm test; kill $!"]:
+            with self.subTest(example=example):
+                for leftover in (".ai-toolkit/verify.json", "log"):
+                    (self.repo / leftover).unlink(missing_ok=True)
+                self.assert_blocked("no check has been recorded")
+                script = re.sub(r"pytest|npm test", "python3 app.py", example.replace("verify.py --", "VERIFY"))
+                self.assertEqual(0, self.outside(script)["exit"])
+                self.assertIsNone(self.gate())
+
+    def test_a_log_the_outer_shell_writes_is_named(self) -> None:
+        script = f"{shlex.quote(sys.executable)} {shlex.quote(str(VERIFY))} -- python3 app.py 2>&1 | tee out.log"
+        run = subprocess.run(["bash", "-c", script], cwd=self.repo, env=clean_env(), capture_output=True, text=True, check=False)
+        self.assertIn("changed files while it ran (out.log), so this record does not count", run.stdout)
+
+    def test_a_closed_stderr_does_not_change_the_exit_code(self) -> None:
+        script = f"{shlex.quote(sys.executable)} {shlex.quote(str(VERIFY))} -- python3 app.py 2>&1 | true; exit ${{PIPESTATUS[0]}}"
+        self.assertEqual(0, subprocess.run(["bash", "-c", script], cwd=self.repo, env=clean_env(), check=False).returncode)
+
+    def test_an_interrupt_ends_the_check_and_records_a_failure(self) -> None:
+        self.write("wait.py", "import os, time\nprint(os.getpid(), flush=True)\ntime.sleep(60)\n")
+        run = subprocess.Popen(
+            [sys.executable, str(VERIFY), "--", "python3", "wait.py"], cwd=self.repo, env=clean_env(),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        check = int(run.stdout.readline())
+        run.send_signal(signal.SIGINT)
+        self.assertEqual(130, run.wait(timeout=20))
+        run.stdout.close()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(check, 0)
+        self.assertEqual(130, verify_record.load(str(self.repo))[-1]["exit"])
+
+    def test_a_path_assignment_in_the_argv_form_is_a_check_that_ran(self) -> None:
+        self.assertEqual(127, self.verify("PATH=/nonexistent", "no-such-program").returncode)
+        self.assertEqual([127], [record["exit"] for record in verify_record.load(str(self.repo))])
+
     def test_a_reader_that_stops_early_does_not_change_the_result(self) -> None:
         self.write("many.py", "import sys\nfor i in range(200000): print(i)\nsys.exit(int(sys.argv[1]))\n")
         for reader in ("| head -1", "2>&1 | head -1", "| grep -q 5", "2>&1 | tail -1"):
             for check, code in (("seq 1 200000", 0), ("python3 many.py 0", 0), ("python3 many.py 4", 4)):
                 with self.subTest(check=check, reader=reader):
+                    (self.repo / ".ai-toolkit" / "verify.json").unlink(missing_ok=True)
                     self.assertEqual(code, self.outside(f"VERIFY {check} {reader}")["exit"])
 
     def test_output_reaches_the_reader_whole_and_in_order(self) -> None:
