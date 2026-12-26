@@ -14,7 +14,8 @@ A single argument runs through `bash -eo pipefail -c`, as GitHub Actions runs a
 `shell: bash` step, so a check that fails before a `|` or `;` fails the run. It
 stops there too: clean up (a server it started) with `trap ... EXIT`. What those
 options do not cover (`check || true`, `check & wait`, `sh -c "check | grep x"`)
-is refused.
+is refused, and a run killed because `head` or `grep -q` closed its pipe records
+nothing.
 
 A program that could not start (exit 126 or 127, and a first word that is no
 program on PATH, no builtin or keyword of bash, with no expansion in it and no
@@ -69,14 +70,19 @@ SHELL = ["bash", "-e", "-o", "pipefail", "-c"]
 # Readers that stop early, which kills the check with SIGPIPE: under pipefail a passing check fails.
 EARLY_READERS = {"head", "less", "more"}
 SHELLS = {"sh", "bash", "dash", "zsh"}
-# Commands that only show something, so a run that ends in one checked nothing there.
-SHOW_ONLY = EARLY_READERS | {"tail", "tee", "cat", "grep", "sed", "awk", "wc", "ls", "echo", "printf", "true", ":"}
-# First words that set a check up or test a condition, whose failure may be ignored.
-CONDITIONS = SHELL_ONLY | {"[", "[[", "test", "!", "command", "if", "elif", "while", "until"}
-# One word (quoted parts included), redirection, operator or bracket of a shell command.
+# Commands that set a check up, test a condition or print. Only their failure may be dropped by
+# `||`, or by `&&` with more to run; any other program might be the check.
+MAY_FAIL = SHELL_ONLY | {
+    "[", "[[", "test", "!", "command", "if", "elif", "while", "until",
+    "rm", "mkdir", "kill", "pkill", "echo", "printf", "date", "sleep", "true", ":",
+}
+# What a check killed for writing to a closed pipe exits with (128 + SIGPIPE).
+PIPE_CLOSED = 141
+HEREDOC = re.compile(r"((?<!<)<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*\n)(?:.*?\n)??[ \t]*\3[ \t]*(?=\n|$)", re.DOTALL)
+# One comment, word (quoted parts included), redirection, operator or bracket of a shell command.
 TOKEN = re.compile(
     r"""[ \t\r]*(
-        &>>? | \d*[<>]+[&|]? | \|\| | && | \|& | [;&|\n()]
+        \#[^\n]* | &>>? | \d*[<>]+[&|]? | \|\| | && | \|& | [;&|\n()]
       | (?: \\. | '[^']*' | "(?:\\.|[^"\\])*" | [^\s;&|()<>'"\\] )+
     )""",
     re.VERBOSE | re.DOTALL,
@@ -133,7 +139,7 @@ def could_not_start(command: list[str], exit_code: int) -> bool:
     with an expansion or a leading `PATH=` is one verify cannot look up, and bash resolves
     a keyword or builtin (`exit 127`, `exec ...`) itself. A word with `/` is looked up
     with `which` alone, since `command -v` can find a file that is not executable."""
-    if exit_code not in COULD_NOT_START:
+    if exit_code not in COULD_NOT_START and not (exit_code == 1 and len(command) == 1):
         return False
     word, path_set = leading_words(command)
     if word is None or word in SHELL_ONLY or shutil.which(word) is not None:
@@ -142,20 +148,68 @@ def could_not_start(command: list[str], exit_code: int) -> bool:
         return True
     if path_set or word.startswith("-") or UNRESOLVED.intersection(word):
         return False
-    return "/" in word or not shell_resolves(word)
+    # bash 3.2 (macOS) with `-e` exits 1, not 126 or 127, for a path it cannot run
+    return "/" in word or (exit_code != 1 and not shell_resolves(word))
 
 
 def tokens(text: str) -> list[str] | None:
-    """The words and operators of a shell command, without brackets; None when a quote does
-    not close (a heredoc with an apostrophe). Quoted operators stay inside their word."""
-    found, at, text = [], 0, text.strip()
+    """The words, operators and brackets of a shell command, without comments, heredoc bodies
+    and `$(...)`; None when a quote does not close. Quoted operators stay inside their word."""
+    found: list[str] = []
+    text = HEREDOC.sub(r"\1", text.strip())
+    at = depth = 0  # depth: brackets open inside a `$(...)`
     while at < len(text):
         match = TOKEN.match(text, at)
         if match is None:
             return None
-        found.append(match[1])
-        at = match.end()
-    return [token for token in found if token not in {"(", ")", "{", "}"}]
+        at, token = match.end(), match[1]
+        if depth or (token == "(" and found and found[-1].endswith("$")):
+            depth += (token == "(") - (token == ")")
+        elif not token.startswith("#"):
+            found.append(token)
+    return found
+
+
+def split(words: list[str], separators: set[str]) -> list[list[str]]:
+    parts: list[list[str]] = [[]]
+    for word in words:
+        if word in separators:
+            parts.append([])
+        else:
+            parts[-1].append(word)
+    return parts
+
+
+def always_fails(words: list[str]) -> bool:
+    return words[:1] == ["false"] or (words[:1] == ["exit"] and words[1:2] != ["0"])
+
+
+def without_failing_groups(words: list[str]) -> list[str]:
+    """`words` with `|| { cat log; exit 1; }` read as `|| false`, and no brackets."""
+    result: list[str] = []
+    at = 0
+    while at < len(words):
+        if words[at] in {"(", "{"} and result[-1:] == ["||"]:
+            end, depth = at, 0
+            while end < len(words):
+                depth += (words[end] in {"(", "{"}) - (words[end] in {")", "}"})
+                if depth == 0:
+                    break
+                end += 1
+            inner = [part for part in split(words[at + 1:end], {";", "\n"}) if part]
+            if inner and always_fails(inner[-1]):
+                result.append("false")
+                at = end + 1
+                continue
+        if words[at] not in {"(", ")", "{", "}"}:
+            result.append(words[at])
+        at += 1
+    return result
+
+
+def program_of(words: list[str]) -> str | None:
+    """The program a simple command starts, past `then`, `do`, `else` and `NAME=value`."""
+    return next((w for w in words if w not in {"then", "do", "else"} and not ASSIGNMENT.match(w)), None)
 
 
 def unquoted(word: str) -> str:
@@ -171,48 +225,53 @@ def hides_failure(command: list[str]) -> str | None:
     words = tokens(command[0]) if len(command) == 1 else command
     if words is None:
         return None
-    for program, flag, text in zip(words, words[1:], words[2:]):
-        if os.path.basename(program) in SHELLS and re.fullmatch(r"-[a-z]*c", flag):
-            inner = unquoted(text) if len(command) == 1 else text
-            if {"|", "|&", "||", ";", "&", "\n"} & set(tokens(inner) or []) and not inner.lstrip().startswith("set -"):
-                return f"`{program} {flag}` drops the exit code of a step that fails; use `bash -eo pipefail -c`"
+    for at, program in enumerate(words):
+        if os.path.basename(program) not in SHELLS:
+            continue
+        flags = []
+        for flag in words[at + 1:]:
+            if not flag.startswith("-") or (flags and re.fullmatch(r"-[a-z]*c", flags[-1])):
+                break
+            flags.append(flag)
+        if not flags or not re.fullmatch(r"-[a-z]*c", flags[-1]) or at + 1 + len(flags) >= len(words):
+            continue  # no `-c`, or options with a value such as `-eo pipefail`
+        inner = words[at + 1 + len(flags)]
+        inner = unquoted(inner) if len(command) == 1 else inner
+        strict = re.match(r"\s*set\s+-\w*e", inner)
+        if {"|", "|&", "||", ";", "&", "\n"} & set(tokens(inner) or []) and not strict:
+            return f"`{program} {flags[-1]}` drops the exit code of a step that fails; use `bash -eo pipefail -c`"
     if len(command) > 1:
         return None
 
+    words = without_failing_groups(words)
     # `a ||` and a newline is one statement
-    words = [word for i, word in enumerate(words) if word != "\n" or words[i - 1] not in {"|", "|&", "||", "&&"}]
+    words = [word for i, word in enumerate(words) if word != "\n" or i == 0 or words[i - 1] not in {"|", "|&", "||", "&&"}]
     while words and words[-1] in {";", "\n"}:
         words.pop()
     if words and words[-1] == "&":
         return "a check in the background has no exit code here"
-    statements: list[list[str]] = [[]]
-    for word in words:
-        if word in {";", "&", "\n"}:
-            statements.append([])
-        else:
-            statements[-1].append(word)
-    last = statements.pop()
+    statements = split(words, {";", "&", "\n"})
+    last = statements[-1]
+    if last[:1] == ["wait"] and all(word.startswith("-") for word in last[1:]):
+        return "`wait` without a process id says nothing about each check; `wait` for each id"
     for statement in statements:
-        # `-e` ignores a failure on the left of `&&`, and the next statement then runs
-        start = 0
-        for i, word in enumerate(statement):
-            if word == "&&":
-                program = next((w for w in statement[start:i] if not ASSIGNMENT.match(w)), None)
-                if program is not None and program not in CONDITIONS:
-                    return f"a failure of `{program}` before `&&` is lost once the next command runs"
-            if word in {"&&", "||"}:
-                start = i + 1
-        if "||" in statement and last and (last[0] in SHOW_ONLY or last[:2] == ["exit", "0"]):
-            return f"`||` drops a failure and `{last[0]}` checks nothing"
-    if last == ["wait"]:
-        return "a bare `wait` exits 0 whatever the checks did; `wait` for each process id"
-    for i, word in enumerate(last[:-1]):
-        after = last[i + 1]
-        if word == "||" and after != "false" and (after != "exit" or last[i + 2:i + 3] == ["0"]):
-            return f"`|| {after}` replaces the exit code of a check that fails"
-    pipes = [i for i, word in enumerate(last[:-1]) if word in {"|", "|&"}]
-    if pipes and last[pipes[-1] + 1] in EARLY_READERS:
-        return f"`{last[pipes[-1] + 1]}` stops reading early, which can fail a check that passes"
+        parts = split(statement, {"&&", "||"})
+        operators = [word for word in statement if word in {"&&", "||"}]
+        for i, operator in enumerate(operators):
+            if operator == "||" and always_fails(parts[i + 1]):
+                continue
+            if operator == "&&" and statement is last:
+                continue  # its failure is the command's
+            # what `||` catches is any failure to its left; `&&` with more to run drops its own
+            for part in parts[:i + 1] if operator == "||" else [parts[i]]:
+                program = program_of(part)
+                if program is not None and program not in MAY_FAIL:
+                    return f"a failure of `{program}` is dropped by the `{operator}` after it"
+        if statement is not last and statement[:1] == ["[["] and not operators:
+            return "bash 3.2 (macOS) goes on after a `[[ ]]` that fails; use `[ ]`"
+        for pipe, reader in zip(statement, statement[1:]):
+            if pipe in {"|", "|&"} and reader in EARLY_READERS:
+                return f"`{reader}` stops reading early, which can fail a check that passes"
     return None
 
 
@@ -332,6 +391,14 @@ def main(argv: list[str]) -> int:
     if exit_code in missing or could_not_start(command, exit_code):
         # a typo is no failed check: recording it would block the tree until that typo passes
         print(f"verify: {shown} could not start (exit {exit_code}); nothing recorded", file=sys.stderr)
+        return exit_code
+
+    if exit_code == PIPE_CLOSED and len(command) == 1 and "|" in command[0]:
+        print(
+            f"verify: a reader in {shown} (`head`, `grep -q`) closed its pipe early (exit {exit_code}), which "
+            "is neither a pass nor a failure; nothing recorded. Use one that reads it all: `grep ... >/dev/null`",
+            file=sys.stderr,
+        )
         return exit_code
 
     after = (verify_record.worktree_changes(top, base, is_protected_path, known_outputs) or ({}, set()))[0]

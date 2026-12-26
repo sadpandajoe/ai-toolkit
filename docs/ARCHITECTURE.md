@@ -79,8 +79,10 @@ typo would otherwise block the tree until that typo passed. A quoted command
 runs through `bash -eo pipefail -c`, as GitHub Actions runs a `shell: bash`
 step, so `pytest | grep failed` and `pytest > log; grep failed log` fail when
 pytest does. It stops at the failure, so a check that starts a server stops it
-with `trap ... EXIT`. What those options don't cover is refused: `|| true`, a
-background job with a bare `wait`, a nested `sh -c "pytest | cat"`. A check
+with `trap ... EXIT`. What those options don't cover is refused: `|| true` after
+anything but a setup command such as `rm` or `[ ... ]`, a background job with a
+bare `wait`, a nested `sh -c "pytest | cat"`. A run killed because `head` or
+`grep -q` closed its pipe records nothing. A check
 that swallows its own failure (inside a script, with `if`, `set +e` or
 `echo "$(...)"`) is still believed. Untracked files
 a check creates are its outputs, remembered apart from the records, left out

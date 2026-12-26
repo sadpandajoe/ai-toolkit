@@ -947,6 +947,10 @@ def own_args(args: list[str]) -> list[str]:
     return args
 
 
+# A pathspec that leaves paths out: `:!docs/PLAN.md`, `:^x`, `:/!x`, `:(top,exclude)x`.
+EXCLUDES = re.compile(r":(?:/?[!^]|\([^)]*\bexclude\b)")
+
+
 def paths_added(action: dict) -> list[str]:
     """What `git add <args>` may stage: the paths it names, and those git lists for it."""
     args = own_args(action.get("args", []))
@@ -961,7 +965,7 @@ def paths_added(action: dict) -> list[str]:
     if "f" not in letters and "--force" not in args:
         listing.append("--exclude-standard")
     listed = git_output(action, [*listing, "--", *(named or [":/"])]) or ""
-    return [path for path in listed.split("\0") if path] + named
+    return [path for path in listed.split("\0") if path] + [arg for arg in named if not EXCLUDES.match(arg)]
 
 
 def check_hook_variables(action: dict) -> None:

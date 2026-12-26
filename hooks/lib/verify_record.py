@@ -212,9 +212,19 @@ def _listed(data: dict) -> list[str]:
 def append(top: str, record: dict) -> Path:
     """Add `record`, keep the newest KEEP runs from the newest KEEP_BASES distinct bases, and
     forget outputs no longer on disk: a path a later change creates under that name is part
-    of the change, not a check's output."""
+    of the change, not a check's output. Checks run in parallel, so one writer at a time: a
+    record lost to another run could be the failure that should block."""
+    import fcntl  # only the writer needs it
+
     path = Path(top) / RECORD
     path.parent.mkdir(exist_ok=True)
+    with path.with_suffix(".lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _append(top, path, record)
+    return path
+
+
+def _append(top: str, path: Path, record: dict) -> None:
 
     def present(paths: list[str]) -> list[str]:
         return sorted({p for p in paths if os.path.lexists(os.path.join(top, p))})
@@ -233,7 +243,6 @@ def append(top: str, record: dict) -> Path:
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps({"records": records, "outputs": outputs}, indent=1) + "\n")
     os.replace(temporary, path)
-    return path
 
 
 def new_record(

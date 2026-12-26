@@ -361,6 +361,8 @@
    "npx lint-staged && git commit -m x",
    "git add -A README.md && git commit -m x",
    "git add . ':!PROJECT.md' ':!PLAN.md' ':!.ai-toolkit' && git commit -m x",
+   "git add docs ':!docs/PLAN.md' && git commit -m x",
+   "git add docs ':(exclude)docs/PLAN.md' && git commit -m x",
    "git add $(git diff --name-only) && git commit -m x",
    "git diff --name-only | xargs git add && git commit -m x",
    "FILES='README.md'; git add $FILES && git commit -m x",

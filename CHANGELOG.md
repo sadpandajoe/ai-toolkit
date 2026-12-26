@@ -19,7 +19,7 @@
   records related checks only, with what CI still runs, and the PR's test plan
   states the level. A quoted command runs through `bash -eo pipefail`, so
   `pytest | grep failed` can't record a failure as a pass; what that doesn't
-  cover (`|| true`, a bare `wait`) is refused. No override lifts it: when nothing meaningful can run, the
+  cover (`pytest || true`, a bare `wait`) is refused. No override lifts it: when nothing meaningful can run, the
   user's agreement goes into a `--partial` record. The session-start hook warns
   when `SKIP_PR_GATE` is still set from v0.3, since it lifts nothing.
 - The git guard catches more honest mistakes: hooks or signing switched off by
