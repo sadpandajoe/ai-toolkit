@@ -633,35 +633,72 @@ class VerifyGateTests(unittest.TestCase):
         # a quoted compound runs
         self.assertEqual(0, self.verify("cd sub && true").returncode)
 
-    def test_a_command_whose_exit_code_is_not_the_checks_is_refused(self) -> None:
-        self.write("bad.py", "raise SystemExit(1)\n")
+    def test_a_failure_before_a_pipe_or_semicolon_is_recorded_as_a_failure(self) -> None:
+        self.write("bad.py", "print('1 failed')\nraise SystemExit(3)\n")
         for command in (
+            "python3 bad.py 2>&1 | grep failed",
+            "python3 bad.py | sed 's/failed/x/'",
+            "python3 bad.py | awk '{print $1}'",
             "python3 bad.py | tail -5",
             "cd . && python3 bad.py 2>&1 | tail -20",
-            "python3 bad.py | grep -v noise | head",
             "python3 bad.py 2>&1 | tee out.log",
             "(python3 bad.py | cat)",
+            "python3 bad.py > out.log 2>&1; grep failed out.log",
             "python3 bad.py; echo \"exit $?\"",
-            "python3 bad.py || true",
+            "python3 bad.py; exit 0",
+            "python3 bad.py\necho done",
+            "python3 bad.py || exit $?",
+            "python3 bad.py || (echo oops; exit 3)",
         ):
             with self.subTest(command=command):
-                result = self.verify(command)
-                self.assertEqual(2, result.returncode, result.stderr)
-                self.assertIn("would hide a failure", result.stderr)
-                self.assertEqual([], verify_record.load(str(self.repo)))
+                self.assert_recorded_failure(command, 3)
+                self.assertIsNotNone(self.gate())
+
+    def test_a_compound_command_that_passes_is_a_pass(self) -> None:
         for command in (
             "echo ok | grep -q ok",
+            "python3 app.py | tail -5",
+            "python3 app.py > out.log 2>&1; grep one out.log",
+            "python3 app.py; echo \"exit $?\"",
             "python3 app.py && echo done",
+            "cd . && python3 app.py; echo done",
+            "[ -f no-such-file ] && echo there; python3 app.py",
+            "rm no-such-file 2>/dev/null || true; python3 app.py",
             "test -z \"$(git ls-files | head -0)\"",
             "x=$(ls | head -1); python3 app.py",
-            "echo 'a | tail'",
-            "bash -o pipefail -c 'python3 app.py | tail -5'",
+            "echo 'a | head' \"b || true\"",
+            "bash -eo pipefail -c 'python3 app.py | tail -5'",
+            "bash -c 'cd . && python3 app.py 2>&1'",
             "python3 app.py | tail -1; exit 0",
+            "if test -f no-such-file; then false; fi; python3 app.py",
         ):
             with self.subTest(command=command):
                 result = self.verify(command)
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertIn("verify: PASS", result.stderr)
+
+    def test_a_command_whose_exit_code_is_not_the_checks_is_refused(self) -> None:
+        self.write("bad.py", "raise SystemExit(1)\n")
+        for command in (
+            ["python3 bad.py || true"],
+            ["python3 bad.py || exit 0"],
+            ["python3 bad.py > out.log 2>&1 || cat out.log"],
+            ["python3 bad.py ||\n  echo failed"],
+            ["{ python3 bad.py || true; }"],
+            ["python3 bad.py > out.log || true; grep failed out.log"],
+            ["python3 bad.py && python3 app.py; echo done"],
+            ["python3 bad.py &"],
+            ["python3 bad.py & python3 app.py & wait"],
+            ["python3 app.py | head -5"],
+            ["bash -c 'python3 bad.py | grep -c x'"],
+            ["bash", "-lc", "python3 bad.py | cat"],
+            ["env", "sh", "-c", "python3 bad.py; echo done"],
+        ):
+            with self.subTest(command=command):
+                result = self.verify(*command)
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertIn("the exit code would not be the check's", result.stderr)
+                self.assertEqual([], verify_record.load(str(self.repo)))
 
     def test_outputs_that_are_gone_are_forgotten(self) -> None:
         self.verify("echo r > report.txt")

@@ -71,13 +71,18 @@ command runs, so `git commit ... && gh pr create` in one command is blocked:
 nothing has checked the commit it would make. The newest run of each
 command on that tree must have passed, so a failed run blocks the tree until
 that same command passes there or the tree changes. A command whose first
-word is no program on PATH and no builtin or keyword of `sh` (exit 126 or 127,
+word is no program on PATH and no builtin or keyword of bash (exit 126 or 127,
 no expansion in the word, no leading `PATH=`) records nothing; one that ran and
 then exited 126 or 127 is a failure. A plain command that names a script or
 pytest file that isn't there (`python3 test_ap.py`) records nothing either: a
-typo would otherwise block the tree until that typo passed. A command that ends
-in `| tail` or `; echo` is refused, since the shell would report that word's
-exit code and a failure would count as a pass. Untracked files
+typo would otherwise block the tree until that typo passed. A quoted command
+runs through `bash -eo pipefail -c`, as GitHub Actions runs a `shell: bash`
+step, so `pytest | grep failed` and `pytest > log; grep failed log` fail when
+pytest does. It stops at the failure, so a check that starts a server stops it
+with `trap ... EXIT`. What those options don't cover is refused: `|| true`, a
+background job with a bare `wait`, a nested `sh -c "pytest | cat"`. A check
+that swallows its own failure (inside a script, with `if`, `set +e` or
+`echo "$(...)"`) is still believed. Untracked files
 a check creates are its outputs, remembered apart from the records, left out
 of later runs, and forgotten once deleted. One that was there before the check
 is part of the tree it ran on, so a scratch file git doesn't ignore blocks the

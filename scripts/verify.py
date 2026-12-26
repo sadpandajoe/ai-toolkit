@@ -5,14 +5,19 @@ Usage:
   python3 <toolkit-root>/scripts/verify.py [--partial "<what CI still runs>"] -- COMMAND [ARG ...]
   python3 <toolkit-root>/scripts/verify.py --status
 
-Runs COMMAND in the current directory (a single argument runs through
-`sh -c`), streams its output, and appends a record to `.ai-toolkit/verify.json`
-at the repository's top level: the commit it started from, the exact
-uncommitted content it saw, the command, its exit code and its level. Exits
-with the command's exit code.
+Runs COMMAND in the current directory, streams its output, and appends a record
+to `.ai-toolkit/verify.json` at the repository's top level: the commit it
+started from, the exact uncommitted content it saw, the command, its exit code
+and its level. Exits with the command's exit code.
+
+A single argument runs through `bash -eo pipefail -c`, as GitHub Actions runs a
+`shell: bash` step, so a check that fails before a `|` or `;` fails the run. It
+stops there too: clean up (a server it started) with `trap ... EXIT`. What those
+options do not cover (`check || true`, `check & wait`, `sh -c "check | grep x"`)
+is refused.
 
 A program that could not start (exit 126 or 127, and a first word that is no
-program on PATH, no builtin or keyword of `sh`, with no expansion in it and no
+program on PATH, no builtin or keyword of bash, with no expansion in it and no
 leading `PATH=`) records nothing, so a typo blocks nothing; a check that ran
 and then exited 126 or 127 (`exit 127`, `exec ...`) is a failure. A shell
 builtin (`cd`, `umask`, ...) checks nothing as the whole command, so it is
@@ -59,9 +64,23 @@ COULD_NOT_START = {126, 127}
 SEPARATORS = set(";&|\n")
 # A first word with one of these is expanded by the shell, so verify cannot say what it ran.
 UNRESOLVED = set("$`~*?[{")
-# Last words whose own exit code replaces the check's: at the end of a pipe, or after `;` or `||`.
-PIPE_ENDS = {"tail", "head", "tee", "cat", "less", "more"}
-ALWAYS_PASS = {"echo", "printf", "true", ":"}
+# How a single quoted argument runs: a failure before a `|` or `;` is the command's failure.
+SHELL = ["bash", "-e", "-o", "pipefail", "-c"]
+# Readers that stop early, which kills the check with SIGPIPE: under pipefail a passing check fails.
+EARLY_READERS = {"head", "less", "more"}
+SHELLS = {"sh", "bash", "dash", "zsh"}
+# Commands that only show something, so a run that ends in one checked nothing there.
+SHOW_ONLY = EARLY_READERS | {"tail", "tee", "cat", "grep", "sed", "awk", "wc", "ls", "echo", "printf", "true", ":"}
+# First words that set a check up or test a condition, whose failure may be ignored.
+CONDITIONS = SHELL_ONLY | {"[", "[[", "test", "!", "command", "if", "elif", "while", "until"}
+# One word (quoted parts included), redirection, operator or bracket of a shell command.
+TOKEN = re.compile(
+    r"""[ \t\r]*(
+        &>>? | \d*[<>]+[&|]? | \|\| | && | \|& | [;&|\n()]
+      | (?: \\. | '[^']*' | "(?:\\.|[^"\\])*" | [^\s;&|()<>'"\\] )+
+    )""",
+    re.VERBOSE | re.DOTALL,
+)
 INTERPRETER = re.compile(r"python[\d.]*|node|ruby|perl|bash|sh|zsh")
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
@@ -95,13 +114,12 @@ def first_word(command: list[str]) -> str | None:
 
 
 def shell_resolves(word: str) -> bool:
-    """Whether `sh` resolves the word (a program, builtin, keyword, function or alias).
-    Only a clean `missing` answer is False: `command -v` exits 1 in bash and 127 in dash
-    for a word it does not find, so the exit code says nothing and the output does."""
+    """Whether bash resolves the word (a program, builtin, keyword, function or alias).
+    Only a clean `missing` answer is False."""
     script = 'if command -v "$1" >/dev/null 2>&1; then echo found; else echo missing; fi'
     try:
         done = subprocess.run(
-            ["sh", "-c", script, "sh", word],
+            ["bash", "-c", script, "bash", word],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -112,9 +130,9 @@ def shell_resolves(word: str) -> bool:
 def could_not_start(command: list[str], exit_code: int) -> bool:
     """Whether a 126/127 exit means the program was never there, rather than a check that
     ran and failed (`"echo r > report.txt; exit 127"`). Unknown counts as ran: a first word
-    with an expansion or a leading `PATH=` is one verify cannot look up, and `sh` resolves
+    with an expansion or a leading `PATH=` is one verify cannot look up, and bash resolves
     a keyword or builtin (`exit 127`, `exec ...`) itself. A word with `/` is looked up
-    with `which` alone, since dash's `command -v` finds a file that is not executable."""
+    with `which` alone, since `command -v` can find a file that is not executable."""
     if exit_code not in COULD_NOT_START:
         return False
     word, path_set = leading_words(command)
@@ -127,23 +145,75 @@ def could_not_start(command: list[str], exit_code: int) -> bool:
     return "/" in word or not shell_resolves(word)
 
 
-def hides_failure(text: str) -> str | None:
-    """The last program of a compound command when its exit code would stand in for the
-    check's (`pytest | tail -5`, `pytest; echo $?`), so a failure would be recorded as a pass."""
-    lexer = shlex.shlex(text.strip(), posix=False, punctuation_chars=True)
-    lexer.whitespace_split = True
+def tokens(text: str) -> list[str] | None:
+    """The words and operators of a shell command, without brackets; None when a quote does
+    not close (a heredoc with an apostrophe). Quoted operators stay inside their word."""
+    found, at, text = [], 0, text.strip()
+    while at < len(text):
+        match = TOKEN.match(text, at)
+        if match is None:
+            return None
+        found.append(match[1])
+        at = match.end()
+    return [token for token in found if token not in {"(", ")", "{", "}"}]
+
+
+def unquoted(word: str) -> str:
     try:
-        # a run of operators is one word: `);` in `x=$(ls | head -1); pytest`
-        words = [word.strip("()") if set(word) <= set("();<>|&") else word for word in lexer]
+        return "".join(shlex.split(word)) if word[:1] in {"'", '"'} else word
     except ValueError:
+        return word
+
+
+def hides_failure(command: list[str]) -> str | None:
+    """Why the command could exit 0 after its check failed, or fail after it passed, in a way
+    `bash -eo pipefail` does not prevent; None when nothing of the kind is seen."""
+    words = tokens(command[0]) if len(command) == 1 else command
+    if words is None:
         return None
-    words = [word for word in words if word]
-    ends = [i for i, word in enumerate(words) if word in {"|", ";", "||", "&&", "&"} and i + 1 < len(words)]
-    if not ends or "\n" in text.strip():
+    for program, flag, text in zip(words, words[1:], words[2:]):
+        if os.path.basename(program) in SHELLS and re.fullmatch(r"-[a-z]*c", flag):
+            inner = unquoted(text) if len(command) == 1 else text
+            if {"|", "|&", "||", ";", "&", "\n"} & set(tokens(inner) or []) and not inner.lstrip().startswith("set -"):
+                return f"`{program} {flag}` drops the exit code of a step that fails; use `bash -eo pipefail -c`"
+    if len(command) > 1:
         return None
-    operator, last = words[ends[-1]], words[ends[-1] + 1]
-    hidden = last in PIPE_ENDS if operator == "|" else last in ALWAYS_PASS and operator in {";", "||"}
-    return last if hidden else None
+
+    # `a ||` and a newline is one statement
+    words = [word for i, word in enumerate(words) if word != "\n" or words[i - 1] not in {"|", "|&", "||", "&&"}]
+    while words and words[-1] in {";", "\n"}:
+        words.pop()
+    if words and words[-1] == "&":
+        return "a check in the background has no exit code here"
+    statements: list[list[str]] = [[]]
+    for word in words:
+        if word in {";", "&", "\n"}:
+            statements.append([])
+        else:
+            statements[-1].append(word)
+    last = statements.pop()
+    for statement in statements:
+        # `-e` ignores a failure on the left of `&&`, and the next statement then runs
+        start = 0
+        for i, word in enumerate(statement):
+            if word == "&&":
+                program = next((w for w in statement[start:i] if not ASSIGNMENT.match(w)), None)
+                if program is not None and program not in CONDITIONS:
+                    return f"a failure of `{program}` before `&&` is lost once the next command runs"
+            if word in {"&&", "||"}:
+                start = i + 1
+        if "||" in statement and last and (last[0] in SHOW_ONLY or last[:2] == ["exit", "0"]):
+            return f"`||` drops a failure and `{last[0]}` checks nothing"
+    if last == ["wait"]:
+        return "a bare `wait` exits 0 whatever the checks did; `wait` for each process id"
+    for i, word in enumerate(last[:-1]):
+        after = last[i + 1]
+        if word == "||" and after != "false" and (after != "exit" or last[i + 2:i + 3] == ["0"]):
+            return f"`|| {after}` replaces the exit code of a check that fails"
+    pipes = [i for i, word in enumerate(last[:-1]) if word in {"|", "|&"}]
+    if pipes and last[pipes[-1] + 1] in EARLY_READERS:
+        return f"`{last[pipes[-1] + 1]}` stops reading early, which can fail a check that passes"
+    return None
 
 
 def codes_of_a_missing_script(command: list[str]) -> frozenset[int]:
@@ -234,11 +304,11 @@ def main(argv: list[str]) -> int:
             'one quoted argument: verify.py -- "cd frontend && npm test"'
         )
 
-    hidden = hides_failure(command[0]) if len(command) == 1 else None
+    hidden = hides_failure(command)
     if hidden:
         parser.error(
-            f"`{hidden}` ends this command, so its exit code would hide a failure of the check. Run the "
-            "check alone; to shorten its output, pipe this script's: verify.py -- pytest 2>&1 | tail -20"
+            f"the exit code would not be the check's: {hidden}. Run the check alone; to shorten its "
+            "output, pipe this script's: verify.py -- pytest 2>&1 | tail -20"
         )
 
     base = verify_record.commit(top) or verify_record.EMPTY_TREE
@@ -250,7 +320,7 @@ def main(argv: list[str]) -> int:
     before, untracked = read
 
     shown = command[0] if len(command) == 1 else shlex.join(command)
-    run = ["sh", "-c", command[0]] if len(command) == 1 else command
+    run = [*SHELL, command[0]] if len(command) == 1 else command
     missing = codes_of_a_missing_script(command)
     try:
         exit_code = subprocess.run(run, check=False).returncode
