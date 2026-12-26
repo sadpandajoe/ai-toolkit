@@ -153,7 +153,7 @@ def shell_texts(command: list[str]) -> list[str]:
         if SHELL.fullmatch(word):
             rest = iter(command[at + 1:])
             if any(re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", flag) for flag in rest):
-                texts.append(next((word for word in rest if not word.startswith("-")), "").strip())
+                texts.append(next((word for word in rest if not word.startswith("-")), ""))
     return texts
 
 
