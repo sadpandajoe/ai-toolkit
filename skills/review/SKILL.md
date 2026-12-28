@@ -69,13 +69,16 @@ second opinion at that point, once.
 
 ## Acting on findings
 
+Confirm every `[major]` before you report, post or fix it, by reproducing it or
+tracing it in the code, and reject a wrong one with a line of evidence. Run the
+check an unconfirmed one names; one you can't settle here is reported as
+unconfirmed. Minor findings need no checking.
+
 A user who asks for a review gets the findings and no edits; fixing them waits
 for their word. When the review is of your own change, the reviewer reports
 everything and the fixer holds the line:
 
-- **Fix only a `[major]` this change causes, once you have confirmed it** by
-  reproducing it or tracing it in the code. Reject a wrong one with a line of
-  evidence. The rest needs no checking.
+- **Fix only a confirmed `[major]` this change causes.**
 - **List everything else for the user**: minor, unconfirmed and older problems,
   in your report rather than the PR, even when the fix looks easy. Two easy
   extras fixed during one review each brought back the bug under review. No
@@ -101,8 +104,8 @@ For login, auth, payment, data-loss or contract changes, check the premise
 first: read the linked issue and earlier comments. A wrong premise is the
 primary finding.
 
-Recommend **Approve** when there is no accepted `[major]`, **Request changes**
-for any accepted `[major]`, and **Comment** when only `[minor]` findings need
+Recommend **Approve** when there is no confirmed `[major]`, **Request changes**
+for any confirmed `[major]`, and **Comment** when only `[minor]` findings need
 attention.
 
 Asking for a review does not authorize posting it. Show the findings with
