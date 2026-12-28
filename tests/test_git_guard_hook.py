@@ -757,6 +757,29 @@ class GitGuardHookTests(unittest.TestCase):
         (cls.clean / ".ai-toolkit" / "config.json").write_text("{}\n")
         git(cls.clean, "add", "PROJECT.md", env={"GIT_INDEX_FILE": str(cls.alt_index)})
 
+        # A commit with a passing scripts/verify.py record, so `gh pr create` cases test
+        # the draft rule alone (the verify gate has its own tests/test_verify_gate.py).
+        cls.verified = cls.make_repo(base / "verified")
+        (cls.verified / "app.py").write_text("x = 1\n")
+        git(cls.verified, "add", "app.py")
+        git(cls.verified, "commit", "-q", "-m", "base")
+        subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "verify.py"), "--", "true"],
+            cwd=cls.verified,
+            env=base_env(),
+            capture_output=True,
+            check=True,
+        )
+        cls.alt_index = base / "alt.index"
+        # a checkout on a feature branch, and one on a detached HEAD
+        cls.feature = cls.make_repo(base / "feature")
+        git(cls.feature, "commit", "-q", "--allow-empty", "-m", "base")
+        git(cls.feature, "switch", "-q", "-c", "feature")
+        git(cls.clean, "remote", "add", "fork", str(base / "no-such-fork"))
+        cls.detached = cls.make_repo(base / "detached")
+        git(cls.detached, "commit", "-q", "--allow-empty", "-m", "base")
+        git(cls.detached, "switch", "-q", "--detach")
+
         git(
             cls.clean,
             "config",
@@ -845,9 +868,9 @@ class GitGuardHookTests(unittest.TestCase):
         # the retired v0.3 override in the session environment lifts nothing either
         self.assert_cases(PR_PUBLISH_BLOCK, self.clean, 2, env={"SKIP_PR_GATE": "1"})
         self.assert_cases(PR_PUBLISH_BLOCK, self.clean, 2, env={"AITK_PR_READY": "0"})
-        self.assert_cases(PR_PUBLISH_ALLOW, self.clean, 0)
+        self.assert_cases(PR_PUBLISH_ALLOW, self.verified, 0)
         self.assert_cases(PR_PUBLISH_LIMITS, self.clean, 0)
-        self.assert_cases(("gh pr create --fill",), self.clean, 0, env={"AITK_PR_READY": "1"})
+        self.assert_cases(("gh pr create --fill",), self.verified, 0, env={"AITK_PR_READY": "1"})
         self.assert_cases(
             ("gh pr merge 12 --squash", "gh pr ready 12", "nohup gh pr ready 12"),
             self.clean,
@@ -931,8 +954,10 @@ class GitGuardHookTests(unittest.TestCase):
         exhausted = [found for found in shell_tokens.commands(spent, cwd) if found.unreadable]
         self.assertEqual([None], [found.workdir for found in exhausted])
         self.assertTrue(all(found.unresolved for found in exhausted))
-        # the user's session override still lifts the block, as for any gh pr publish
-        git_guard.evaluate(spent + "; gh pr merge 12", cwd, {"AITK_PR_READY": "1"})
+        # the user's session override doesn't lift it: the text could hide a `gh pr create`,
+        # and no override lifts the PR gate
+        with self.assertRaises(git_guard.Blocked):
+            git_guard.evaluate(spent + "; gh pr merge 12", cwd, {"AITK_PR_READY": "1"})
 
     def test_a_101_entry_config_prefix_with_an_alias_on_the_last_entry_blocks(self) -> None:
         # No count is parsed: the alias key anywhere in the prefix, next to a gated mention, blocks.
