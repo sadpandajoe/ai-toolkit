@@ -475,9 +475,13 @@ def body_runs_git_commit_or_push(body: str) -> bool:
 QUOTED_HEREDOC = re.compile(r"<<-?\s*(['\"])(\w+)\1[^\n]*\n(?:.*?\n)??\s*\2(?=\s|$)", re.S)
 # A shell, `eval` or `source` at the start of a command, or behind a wrapper such as `nice` or
 # `sudo`: it may run the text it is given.
+WRAPPER = r"(?:sudo|doas|env|time|command(?![ \t]+-[vV])|timeout|nohup|nice|ionice|stdbuf|exec)[ \t]+"
+PLAIN_WORD = r"[^\s=;&|'\"`]+"
 RUNS_TEXT = re.compile(
     r"(?:^|[;&|(]|\bxargs\b[^\n]*|\bthen\b|\bdo\b)[ \t]*"
-    r"(?:(?:sudo|doas|env|time|command|timeout|nohup|nice|ionice|stdbuf|exec)[ \t](?:[^\n;&|'\"`]*?[ \t/])?)?"
+    # the wrapper's own words are options, their values, assignments and numbers: a sentence
+    # that starts with "time" or "command" has others
+    rf"(?:{WRAPPER}(?:{WRAPPER}|(?:{PLAIN_WORD}=\S*|\d\S*)[ \t]+|-\S*[ \t]+(?:(?!{WRAPPER}|\d|-){PLAIN_WORD}[ \t]+)?)*(?:\S*/)?)?"
     r"(?:(?:ba|z|da|fi)?sh|eval|source)\b",
     re.M,
 )
@@ -958,10 +962,9 @@ def is_protected_path(path: str) -> bool:
 
 
 def own_args(args: list[str]) -> list[str]:
-    for stop, token in enumerate(args):
-        if token in SEPARATORS:
-            return args[:stop]
-    return args
+    """A git command's own arguments, without its redirections."""
+    stop = next((at for at, token in enumerate(args) if token in SEPARATORS), len(args))
+    return shell_tokens.drop_redirections(args[:stop])
 
 
 # A pathspec that leaves paths out: `:!docs/PLAN.md`, `:^x`, `:/!x`, `:(top,exclude)x`.
@@ -1033,12 +1036,12 @@ def check_replayed_commits(action: dict) -> None:
 NEW_BRANCH_FLAGS = {"-b", "-B", "-c", "-C", "--create", "--force-create", "--orphan"}
 
 
-def branch_switched_to(action: dict) -> tuple[str, str] | None:
+def branch_switched_to(action: dict, place: dict) -> tuple[str, str] | None:
     """The branch a checkout, switch or rename leaves checked out, and the revision it then
     points at. None when the branch stays (a file checkout); an empty name when the guard
     can't tell which one it is (`git checkout "$B"`, a tag)."""
     args = own_args(action.get("args", []))
-    words = [arg for arg in args if not arg.startswith("-")]
+    words = [arg for arg in args if arg == "-" or not arg.startswith("-")]
     if action["subcommand"] == "branch":
         if not {"-m", "-M", "--move"} & set(args) or len(words) not in {1, 2}:
             return None
@@ -1046,8 +1049,10 @@ def branch_switched_to(action: dict) -> tuple[str, str] | None:
         return (words[-1], "HEAD") if len(words) == 1 or words[0] == current else None
     if "--" in args:
         return None
-    if args == ["-"]:
-        previous = (git_output(action, ["rev-parse", "--abbrev-ref", "@{-1}"]) or "").strip()
+    if words == ["-"]:
+        previous = place.get("previous")  # the reflog knows no switch this command made
+        if previous is None:
+            previous = (git_output(action, ["rev-parse", "--abbrev-ref", "@{-1}"]) or "").strip()
         return previous, previous
     if NEW_BRANCH_FLAGS & set(args):
         return words[0] if words else "", words[1] if len(words) > 1 else "HEAD"
@@ -1062,6 +1067,17 @@ def branch_switched_to(action: dict) -> tuple[str, str] | None:
         return words[0], remote.strip()  # git makes a local branch of that name
     at_top = os.path.lexists(os.path.join(action["workdir"] or "", words[0]))
     return None if at_top and not re.search(r"[$`]", words[0]) else ("", "")
+
+
+def follow_switch(action: dict, place: dict) -> tuple[str, str] | None:
+    """`branch_switched_to`, noted in `place`, where the command's next `git checkout -` looks."""
+    landed = branch_switched_to(action, place)
+    if landed:
+        if action["subcommand"] != "branch":
+            current = git_output(action, ["branch", "--show-current"]) or ""
+            place["previous"] = place.get("branch", current.strip())
+        place["branch"] = landed[0]
+    return landed
 
 
 def check_commit(action: dict, added_before: list[str]) -> None:
@@ -1592,6 +1608,7 @@ def head_after(earlier: list[shell_tokens.Command], cwd: str, workdir: str) -> t
     subcommand that changes it to one the guard cannot see, and the branch they switch to."""
     here = new_action(workdir, {}, {})
     moved = switched = None
+    place: dict = {}
     for command in earlier:
         actions = parse_git_actions(command.argv, command.workdir or cwd)
         for action in [*actions, *(nested for action in actions for nested in expand_configured_alias(action))]:
@@ -1601,10 +1618,11 @@ def head_after(earlier: list[shell_tokens.Command], cwd: str, workdir: str) -> t
                     moved = moved or action["subcommand"]
             elif action.get("subcommand") in {"checkout", "switch"}:
                 if git_place(action, "--show-toplevel") == git_place(here, "--show-toplevel"):
-                    back = own_args(action.get("args", [])) == ["-"]
-                    name, revision = branch_switched_to(action) or ("", "")
+                    back = "-" in own_args(action.get("args", []))
+                    before = place.get("previous", "@{-1}")
+                    name, revision = follow_switch(action, place) or ("", "")
                     if back or revision == f"refs/heads/{name}":  # one that exists already
-                        switched = "@{-1}" if back else name
+                        switched = before if back else name
     return moved, switched
 
 
@@ -1674,17 +1692,17 @@ def evaluate(command: str, cwd: str, environ: dict[str, str]) -> None:
     check_pr_verified(command, cwd)
 
     actions: list[dict] = []
-    places: dict[str, dict] = {}  # what the command has done so far in each directory
+    places: dict[str, dict] = {}  # what the command has done so far in each checkout
     main_names = set(MAIN_ASSIGNMENT.findall(command))
     for action in parse_git_actions(tokens, cwd):
         subcommand = action.get("subcommand")
-        place = places.setdefault(action["workdir"], {})
+        top = (git_output(action, ["rev-parse", "--show-toplevel"]) or "").strip()
+        place = places.setdefault(top or action["workdir"], {})
         if subcommand in {"checkout", "switch", "branch"}:
-            landed = branch_switched_to(action)
+            landed = follow_switch(action, place)
             if landed:
-                branch, head = landed
-                kept = head == "HEAD"  # a new or renamed branch starts at the commit checked out
-                place.update(branch=branch, head=place.get("head") if kept else head)
+                kept = landed[1] == "HEAD"  # a new or renamed branch starts at the commit checked out
+                place["head"] = place.get("head") if kept else landed[1]
                 place["new_commits"] = kept and place.get("new_commits", False)
         elif subcommand == "config":
             check_config_write(action)
