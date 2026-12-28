@@ -186,6 +186,18 @@ class VerifyGateTests(unittest.TestCase):
             with self.subTest(before=before):
                 self.assert_blocked("in the same command", command=f"{before} && {CREATE}")
 
+    def test_a_round_trip_ends_on_the_branch_it_started_from(self) -> None:
+        for branch in ("unchecked", "other"):
+            self.git("switch", "-q", "-c", branch)
+            self.git("commit", "-q", "--allow-empty", "-m", branch)
+            self.write(f"{branch}.py", "x = 1\n")
+            self.commit(f"{branch}.py")
+        self.git("switch", "-q", "unchecked")
+        self.git("switch", "-q", "feature")
+        self.verify("true")
+        self.assertIsNone(self.gate(f"git switch other && git switch - && {CREATE}"))
+        self.assert_blocked(command=f"git switch - && {CREATE}")
+
     def test_a_branch_the_same_command_switches_to_is_the_one_checked(self) -> None:
         self.git("switch", "-q", "-c", "other")
         self.write("app.py", "print('other')\n")
