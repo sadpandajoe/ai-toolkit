@@ -146,6 +146,12 @@ UNKNOWN_CD_TARGET = re.compile(r"[$`\n\t*?\[]")
 # The one substitution `advance_dir` resolves instead of leaving unknown: the git top level
 # of the current directory. Exactly this text, in the `$(...)` or the backtick spelling.
 TOPLEVEL_SUBSTITUTIONS = ("$(git rev-parse --show-toplevel)", "`git rev-parse --show-toplevel`")
+# The spellings of the branch checked out where the command runs.
+BRANCH_SUBSTITUTIONS = tuple(
+    quoted.format(query)
+    for query in ("git branch --show-current", "git rev-parse --abbrev-ref HEAD", "git symbolic-ref --short HEAD")
+    for quoted in ("$({})", "`{}`")
+)
 
 HEREDOC = re.compile(r"<<(-?)[ \t]*(['\"]?)([^\s'\"<>;|&()\\]+)\2")
 WORD_START = " \t\n;&|("
@@ -278,24 +284,25 @@ def tokenize(text: str) -> list[str]:
     return [part for token in lexer for part in split_operators(token)]
 
 
-def join_toplevel(tokens: list[str]) -> list[str]:
-    """Rejoin `$ ( git rev-parse --show-toplevel )` and its backtick spelling into one word.
+KNOWN_SUBSTITUTIONS = [(tokenize(text), text) for text in TOPLEVEL_SUBSTITUTIONS + BRANCH_SUBSTITUTIONS]
+
+
+def join_known(tokens: list[str]) -> list[str]:
+    """Rejoin an unquoted top-level or current-branch substitution into one word.
 
     The lexer breaks the unquoted forms at the parentheses (or the backticks' spaces); quoted,
-    they are already one word. All three read as the same word, which `advance_dir` resolves.
+    they are already one word.
     """
     joined: list[str] = []
     index = 0
     while index < len(tokens):
-        if tokens[index : index + 6] == ["$", "(", "git", "rev-parse", "--show-toplevel", ")"]:
-            joined.append(TOPLEVEL_SUBSTITUTIONS[0])
-            index += 6
-        elif tokens[index : index + 3] == ["`git", "rev-parse", "--show-toplevel`"]:
-            joined.append(TOPLEVEL_SUBSTITUTIONS[1])
-            index += 3
-        else:
-            joined.append(tokens[index])
-            index += 1
+        word, size = tokens[index], 1
+        if word in {"$", "`git"}:
+            for split, text in KNOWN_SUBSTITUTIONS:
+                if tokens[index : index + len(split)] == split:
+                    word, size = text, len(split)
+        joined.append(word)
+        index += size
     return joined
 
 
@@ -821,7 +828,7 @@ def commands(
     start = workdir
     inherited = dict(inherited or {})
     try:
-        tokens = join_toplevel(tokenize(text))
+        tokens = join_known(tokenize(text))
     except ValueError:
         yield Command([], inherited, unresolved_dir(text, workdir), True, text)
         return

@@ -31,6 +31,17 @@
   command no longer stages files or runs a program the command names.
   `tests/guard_commands.json` lists what it blocks, allows and misses;
   ARCHITECTURE says who it is for.
+- The git guard blocks pushing new commits straight to `main`/`master`, unless
+  the session started with `AITK_PR_READY=1`; syncing a fork and a new
+  repository's first push are allowed. It also catches a force-push to main
+  after `git checkout -q`, `-B` or `git branch -M`, after `cd "$(git rev-parse
+  --show-toplevel)"`, or in backticks behind `nice`, `sudo` or `timeout`;
+  `HUSKY=0` or `SKIP=` on a merge, rebase, cherry-pick, revert or pull; `git
+  config --unset core.hooksPath`; and the cloud-session `gh api .../ccr/` calls
+  that ready or auto-merge a pull request.
+- The git guard no longer blocks force-pushing a feature branch after switching
+  to it from main, `gh pr create` with `--dry-run` or `--head "$(git branch
+  --show-current)"`, or `git merge --abort; gh pr create`.
 - A crash in the pre-push check's parser blocks a push instead of letting it
   through unchecked.
 - `rules/universal.md`: fix the root cause, not the test; attachment names and

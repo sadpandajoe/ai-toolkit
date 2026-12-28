@@ -190,6 +190,27 @@ class VerifyGateTests(unittest.TestCase):
                 self.assertIsNone(self.gate(f"{switch} && {CREATE} --head feature"))
         self.assertIsNone(self.gate(f"git switch feature && {CREATE}"))
 
+    def test_a_head_that_asks_git_for_the_current_branch_is_the_current_branch(self) -> None:
+        self.git("switch", "-q", "-c", "other")
+        self.write("app.py", "print('two')\n")
+        self.commit("app.py")
+        heads = ('"$(git branch --show-current)"', "$(git branch --show-current)", '"$(git rev-parse --abbrev-ref HEAD)"')
+        for head in heads:
+            with self.subTest(head=head):
+                self.assert_blocked("no check has been recorded", command=f"{CREATE} --head {head}")
+        self.verify("true")
+        for head in heads:
+            with self.subTest(head=head):
+                self.assertIsNone(self.gate(f"{CREATE} --head {head}"))
+                self.assert_blocked(command=f"git switch feature && {CREATE} --head {head}")
+
+    def test_a_dry_run_and_an_aborted_merge_open_nothing_new(self) -> None:
+        self.assertIsNone(self.gate("gh pr create --dry-run --fill"))
+        self.assert_blocked(command=f"{CREATE} --title --dry-run")  # the title, not the flag
+        self.assert_blocked("no check has been recorded", command=f"git merge --abort; {CREATE}")
+        self.verify("true")
+        self.assertIsNone(self.gate(f"git merge --abort; {CREATE}"))
+
     def test_many_new_files_are_read_in_one_go(self) -> None:
         names = ["plain.py", "with space.py", "naïve.py", '"quoted".py', "new\nline.py", "cr\r"]
         for name in names:

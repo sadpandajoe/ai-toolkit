@@ -200,7 +200,32 @@
    "cd ../wt-feature && gh pr ready",
    "gh api repos/o/r/pulls -f title='Add parser' -f head=feature -f base=main",
    "git add README.md && git commit -m x && git push && gh pr create --draft --title t --body b",
-   "git add README.md && git commit -m x && git push origin HEAD && gh pr create --draft --fill"
+   "git add README.md && git commit -m x && git push origin HEAD && gh pr create --draft --fill",
+   "git checkout -q main && git push -f",
+   "git switch -q main && git push -f",
+   "git checkout -B main && git push -f",
+   "git branch -M main && git push -f",
+   "git checkout -f main && git push --force-with-lease",
+   "cd {MAIN} && cd \"$(git rev-parse --show-toplevel)\" && git push -f",
+   "HUSKY=0 git merge topic",
+   "HUSKY=0 git rebase main",
+   "SKIP=mypy git cherry-pick topic",
+   "HUSKY=0 git revert HEAD",
+   "HUSKY=0 git pull",
+   "git config --unset core.hooksPath",
+   "git config unset core.hooksPath",
+   "git config --local --unset-all core.hooksPath",
+   "gh api -X POST repos/o/r/pulls/5/ccr/ready_for_review",
+   "gh api -X PUT repos/o/r/pulls/5/ccr/auto_merge -f merge_method=squash",
+   "nice bash -c '`git push -f origin main`'",
+   "sudo bash -c '`git push -f origin main`'",
+   "timeout 5 bash -c '`git push -f origin main`'",
+   "git push origin HEAD:main",
+   "git push origin feature:main",
+   "git add README.md && git commit -m x && git push origin HEAD:main",
+   "git checkout main && git merge feature && git push",
+   "git switch -q main && git merge --squash feature && git commit -m x && git push origin main",
+   "git push -u origin HEAD:refs/heads/main 2>&1 | tail -3"
   ],
   "main": [
    "git push --force",
@@ -212,7 +237,24 @@
    "git commit --amend --no-edit && git push -f",
    "git push origin HEAD --force",
    "git push -f origin HEAD",
-   "cd {FEAT} && git add . && git commit -m \"x\""
+   "cd {FEAT} && git add . && git commit -m \"x\"",
+   "cd \"$(git rev-parse --show-toplevel)\" && git push -f",
+   "cd $(git rev-parse --show-toplevel) && git push --force-with-lease",
+   "git add README.md && git commit -m x && git push",
+   "git commit -am x && git push origin main",
+   "git commit -am x; git push -u origin HEAD",
+   "git merge feature && git push",
+   "git cherry-pick topic && git push origin main",
+   "git push --force origin \"$(git branch --show-current)\"",
+   "git push --force origin $(git branch --show-current)"
+  ],
+  "ahead": [
+   "git push",
+   "git push origin main",
+   "git push origin HEAD",
+   "git push -u origin main",
+   "git pull --rebase && git push",
+   "git push origin main --follow-tags"
   ]
  },
  "allowed": {
@@ -579,7 +621,19 @@
    "cd src && git config core.hooksPath .githooks",
    "git config core.hooksPath .git/hooks",
    "git config --get commit.gpgsign --default false",
-   "git config get --default false commit.gpgsign"
+   "git config get --default false commit.gpgsign",
+   "cd \"$(git rev-parse --show-toplevel)\" && git push -f",
+   "git merge --abort; gh pr create --draft --fill",
+   "gh pr create --draft --fill --head \"$(git branch --show-current)\"",
+   "gh pr create --draft --fill --head $(git rev-parse --abbrev-ref HEAD)",
+   "gh pr create --dry-run --title x --body y",
+   "gh pr create --draft --dry-run --fill",
+   "gh api repos/o/r/pulls/5/ccr/review_threads",
+   "gh api -X POST repos/o/r/pulls/5/ccr/convert_to_draft",
+   "gh api -X DELETE repos/o/r/pulls/5/ccr/auto_merge",
+   "git push --dry-run origin HEAD:main",
+   "git push origin main",
+   "time ./build.sh && git commit -m 'docs: why `git push --force` is blocked'"
   ],
   "main": [
    "git push",
@@ -588,7 +642,42 @@
    "git -C ../feat status",
    "cd ../feat && git add README.md && git commit -m x",
    "git pull",
-   "git push origin main"
+   "git push origin main",
+   "git checkout feature && git push --force-with-lease",
+   "git switch feature && git push --force-with-lease",
+   "git checkout -f topic && git push -f",
+   "git checkout -q feature && git push -f origin HEAD",
+   "git checkout -b new && git push -f -u origin HEAD",
+   "git checkout -b new && git add README.md && git commit -m x && git push -u origin HEAD",
+   "git switch -c new && git commit -am x && git push -u origin new",
+   "git checkout -b new origin/main && git commit -am x && git push",
+   "git checkout -b new && git commit -am x && git push -u origin \"$(git branch --show-current)\"",
+   "git checkout \"$B\" && git commit -am x && git push",
+   "git pull && git push",
+   "git fetch && git merge --ff-only origin/main && git push",
+   "git commit -am x && git push --dry-run",
+   "git tag v1 && git push --tags",
+   "git push origin v1.0.0",
+   "git commit -am x && git push origin HEAD:refs/heads/fix/x"
+  ],
+  "ahead": [
+   "git push --tags",
+   "git checkout -b fix && git push -u origin fix",
+   "git push origin HEAD:fix",
+   "git push origin main:fix/main",
+   "git branch fix && git reset --hard origin/main && git push -u origin fix"
+  ],
+  "fork": [
+   "git push origin main",
+   "git push",
+   "git push origin upstream/main:main",
+   "git fetch upstream && git merge --ff-only upstream/main && git push origin main",
+   "git fetch upstream && git reset --hard upstream/main && git push"
+  ],
+  "fresh": [
+   "git push -u origin main",
+   "git branch -M main && git push -u origin main",
+   "git add . && git commit -m 'first' && git push -u origin main"
   ]
  },
  "known_gaps": {
@@ -603,7 +692,7 @@
   ],
   "main": [
    "(cd ../feat && npm test); git push --force",
-   "git push --force origin $(git branch --show-current)"
+   "B=$(git branch --show-current); git commit -am x && git push origin \"$B\""
   ]
  },
  "known_over_blocks": {
