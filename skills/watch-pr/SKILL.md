@@ -68,7 +68,7 @@ stops instead of ending the turn with a plan or a question.
   is 1 green, raised to 5 after any flaky or transient failure, unless the
   user set `--greens`.
 - **Escalated:**
-  - a failure group survives two fixes;
+  - a failure group survives three fixes;
   - a history rewrite or conflict resolution is needed;
   - a human decision is needed;
   - three distinct flaky resets have happened;

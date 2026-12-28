@@ -11,12 +11,15 @@ script's header describes its report. Extra and moved lines are leaks until
 proven otherwise; each missing line must match an adaptation you made.
 
 Exit 0 with no conflicts resolved is `CLEAN`. Otherwise get an independent
-read from the `reviewer` agent. It knows nothing of this audit, so its prompt
-carries the source SHA, the target SHA, the script output verbatim, your
-adaptation summary, and the ask: compare `git diff <source>^..<source>` with
-`git diff HEAD^..HEAD` hunk by hunk, trace each extra hunk with `git log
---oneline <source-branch> -S "<line>" -- <file>`, and return the script output
-verbatim, a per-hunk origin verdict, and `CLEAN`, `LEAK — revert <hunks>` or an
+read from the `reviewer` agent. It knows nothing of this audit and can't run
+commands, so its prompt carries the source and target SHAs, your adaptation
+summary, and the output, verbatim, of:
+- the script;
+- `git diff <source>^..<source>` and `git diff HEAD^..HEAD`;
+- `git log --oneline <source-branch> -S "<line>" -- <file>` for each extra hunk.
+
+The ask: compare the two diffs hunk by hunk, and return a per-hunk origin
+verdict and `CLEAN`, `LEAK — revert <hunks>` or an
 escalation. Revert named leaks, amend, and audit the amended commit again. A
 leak that looks like a required prerequisite goes to the user. Record `CLEAN`,
 `LEAKED-REVERTED` or `ESCALATED`.

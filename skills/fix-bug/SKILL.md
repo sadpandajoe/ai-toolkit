@@ -50,8 +50,8 @@ it only if the user accepts.
 
 - A regression test is required; skipping it needs the user to accept the
   gap explicitly.
-- A risky fix (as the `review` skill defines it) gets a second opinion from
-  the `review` skill before the PR.
+- The `review` skill says which fixes need a review before the PR, and what
+  the reviewer is told.
 
 ## PR
 

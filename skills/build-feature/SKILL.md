@@ -54,9 +54,8 @@ atomically.
 
 ## Finish
 
-- A risky change (as the `review` skill defines it) gets a second opinion from
-  the `review` skill. Multi-phase work gets one more over the whole branch at
-  the end.
+- The `review` skill says which changes need a review. Risky work built in
+  phases gets one more second opinion over the whole branch at the end.
 - A fresh git worktree shares `.git` but not dependencies, build outputs or
   `.env` files. Install from the lockfile and copy the `.env*` files from the
   main checkout. Ask before copying one named for production.

@@ -30,10 +30,11 @@ says how) and another check passed; the test plan then names the tests that
 fail on both, and any that fail only here are the change's to fix. Commit in an
 earlier command than `gh pr create`: the guard blocks the two together.
 
-Anything risky should have had a `review`. A UI change needs its before and
-after screenshots or video in hand; capture them with the `test-pr` skill.
-`gh` cannot upload images, so list the media files under the test plan and
-tell the user to drag them in, unless the repository has another convention.
+Decide whether the change is risky, as the `review` skill defines it, and get
+the review that calls for. A UI change needs its before and after screenshots
+or video in hand; capture them with the `test-pr` skill. `gh` cannot upload
+images, so list the media files under the test plan and tell the user to drag
+them in, unless the repository has another convention.
 
 ## Title
 
@@ -51,7 +52,8 @@ Fill the repository's PR template when there is one
   codebase;
 - **Changes**: grouped by area, not a file list;
 - **Test plan**: what ran and its level (strong, or partial with what CI still
-  runs), what did not run, plus the UI media;
+  runs), what did not run, plus the UI media, and one line saying whether the
+  change is risky or normal and why;
 - **Related**.
 
 For a bug fix with a confirmed root cause, replace Changes with **Incident

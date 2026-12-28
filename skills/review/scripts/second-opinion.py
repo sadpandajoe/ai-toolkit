@@ -9,12 +9,15 @@ file pointers; it may still read the repository, read-only.
 
 Usage:
   skills/review/scripts/second-opinion.py [--base REF] [--via codex|claude]
-                                          [--deep] [--brief TEXT] [--dry-run]
+                                          [--effort high|xhigh] [--deep]
+                                          [--brief TEXT] [--dry-run]
                                           [--file FILE | PATH ...]
 
   --base REF   compare the working tree with the merge base of REF
                (default: origin/HEAD, then main, then master)
-  --deep       the deep tier: a larger model at xhigh effort, for security,
+  --effort     how hard the reviewer thinks: high (default), or xhigh for
+               risky changes
+  --deep       the deep tier: a larger model, at xhigh effort, for security,
                architecture or adversarial passes
   --brief      what the change is for and what to look at hardest
   --dry-run    print the command instead of running it
@@ -22,7 +25,9 @@ Usage:
                git-excluded and so never appears in one
   PATH ...     limit the diff to these paths
 
-Exit codes: the provider CLI's own, or 2 for a usage or setup error.
+Exit codes: the provider CLI's own, or 2 for a usage or setup error. Anything
+but 0 means there was no complete review: a run cut off by its cost limit
+exits 1.
 """
 
 from __future__ import annotations
@@ -43,10 +48,10 @@ CONTRACT = ROOT / "agents" / "claude" / "reviewer.md"
 # Promoting a model is a one-line change here.
 MODELS = {
     "codex": {"standard": "gpt-6.1-sol", "deep": "gpt-6-astra"},
-    "claude": {"standard": "claude-opus-5-5", "deep": "claude-fable-5-2"},
+    "claude": {"standard": "claude-opus-5-6", "deep": "claude-fable-5-2"},
 }
 EFFORT = {"standard": "high", "deep": "xhigh"}
-CLAUDE_BUDGET_USD = {"standard": "5", "deep": "15"}
+CLAUDE_BUDGET_USD = {"high": "5", "xhigh": "15"}
 GIT_READ_RULES = ("Bash(git log *)", "Bash(git show *)", "Bash(git diff *)", "Bash(git blame *)")
 
 
@@ -101,9 +106,9 @@ def build_file_prompt(name: str, text: str, brief: str) -> str:
     return "\n\n".join(parts) + "\n"
 
 
-def build_command(provider: str, tier: str, repo: Path, contract: str) -> list[str]:
+def build_command(provider: str, tier: str, repo: Path, contract: str, effort: str | None = None) -> list[str]:
     model = MODELS[provider][tier]
-    effort = EFFORT[tier]
+    effort = effort or EFFORT[tier]
     if provider == "codex":
         return [
             "codex",
@@ -151,7 +156,7 @@ def build_command(provider: str, tier: str, repo: Path, contract: str) -> list[s
         "--permission-prompts",
         "none",
         "--max-budget-usd",
-        CLAUDE_BUDGET_USD[tier],
+        CLAUDE_BUDGET_USD[effort],
         "--append-system-prompt",
         contract,
         "--disallowedTools",
@@ -173,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("paths", nargs="*")
     parser.add_argument("--base")
     parser.add_argument("--via", choices=sorted(MODELS))
+    parser.add_argument("--effort", choices=("high", "xhigh"))
     parser.add_argument("--deep", action="store_true")
     parser.add_argument("--brief", default="")
     parser.add_argument("--dry-run", action="store_true")
@@ -180,6 +186,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.file and (args.paths or args.base):
         parser.error("--file reviews one file; it takes no --base or PATH")
+    if args.deep and args.effort == "high":
+        parser.error("--deep always runs at xhigh")
 
     top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
     if top.returncode != 0:
@@ -204,14 +212,17 @@ def main(argv: list[str] | None = None) -> int:
         prompt = build_prompt(diff, base, args.brief)
 
     if args.dry_run:
-        print(" ".join(build_command(provider, tier, repo, "<reviewer contract>")))
+        print(" ".join(build_command(provider, tier, repo, "<reviewer contract>", args.effort)))
         print(f"# prompt: {len(prompt)} characters on stdin, {subject}")
         return 0
-    command = build_command(provider, tier, repo, contract_body(CONTRACT.read_text()))
+    command = build_command(provider, tier, repo, contract_body(CONTRACT.read_text()), args.effort)
     if shutil.which(command[0]) is None:
         print(f"second-opinion: the {command[0]} CLI is not on PATH; install it or pass --via", file=sys.stderr)
         return 2
-    return subprocess.run(command, input=prompt, text=True, cwd=repo).returncode
+    exit_code = subprocess.run(command, input=prompt, text=True, cwd=repo).returncode
+    if exit_code != 0:
+        print(f"second-opinion: the review did not finish (exit {exit_code}); it does not count as one", file=sys.stderr)
+    return exit_code
 
 
 if __name__ == "__main__":
