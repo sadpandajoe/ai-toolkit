@@ -1391,8 +1391,10 @@ class GitGuardHookTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5.0)
         self.assertEqual(30000, len(actions))
         self.assertTrue(all(len(action["args"]) == 3 for action in actions))
-        with self.assertRaises(git_guard.Blocked):
-            git_guard.evaluate(text, str(self.clean), {})
+        with mock.patch.object(git_guard, "git_output", wraps=git_guard.git_output) as asked:
+            with self.assertRaises(git_guard.Blocked):
+                git_guard.evaluate(text, str(self.clean), {})
+        self.assertLess(asked.call_count, 10)  # not once for every push
 
     def test_the_guard_stops_itself_before_its_hook_timeout_and_blocks(self) -> None:
         def slow(*_args: object) -> None:
