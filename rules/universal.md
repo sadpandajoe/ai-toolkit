@@ -18,7 +18,8 @@ boundaries.
 - **Hooks are boundaries.** The git guard blocks `--no-verify`, force-pushing
   or deleting `main`/`master`, committing local notes (the files `handoff`
   lists) or `.ai-toolkit/`, and, unless the user started the session with
-  `AITK_PR_READY=1`, a non-draft PR and `gh pr ready`/`gh pr merge`. It blocks
+  `AITK_PR_READY=1`, pushing new commits to `main`/`master`, a non-draft PR
+  and `gh pr ready`/`gh pr merge`. It blocks
   `gh pr create` until `<toolkit-root>/scripts/verify.py` has recorded a
   passing check on that exact tree. A command that sets an override is
   blocked. Never work around the guard: run the real check it asks for, or

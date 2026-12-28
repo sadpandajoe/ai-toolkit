@@ -1,7 +1,12 @@
 """The git guard's bar: what it blocks and allows, on the commands an agent really types.
 
-`guard_commands.json` holds the commands, each evaluated in a feature checkout (or, under
-`main`, a checkout of main) with local notes lying untracked in it. No command is run.
+`guard_commands.json` holds the commands, each evaluated in one of these checkouts. No
+command is run. `feature` is a branch one commit ahead of main, with local notes lying
+untracked in it; `main` is a checkout of main with nothing to push; `ahead` has a commit on
+main that no remote has; `fork` is a fork whose main is behind its upstream's; and `fresh`
+is a new repository that has pushed nothing yet. `branched` is a branch made from main, and
+`returned` a main checkout whose previous branch was `topic`. `master` is `ahead` where the
+branch is called master, and `tracking` a branch whose plain push goes to main.
 `blocked` are honest mistakes and shortcuts, `allowed` is ordinary work, and `known_gaps`
 are mistakes the guard misses, and `known_over_blocks` ordinary work it blocks, both accepted
 (docs/ARCHITECTURE.md). A verdict in that file changes only when the user agrees.
@@ -53,9 +58,33 @@ class GuardCommandTests(unittest.TestCase):
         git(main, "push", "-q", "-u", "origin", "HEAD:main")
         for branch, name in (("feature", "feat"), ("wt-feature", "wt-feature")):
             git(main, "worktree", "add", "-q", "-b", branch, f"../{name}")
+            git(base / name, "commit", "-q", "--allow-empty", "-m", "work")
             git(base / name, "push", "-q", "-u", "origin", branch)
         for branch in ("topic", "old-feature", "maintenance", "fix-main-crash"):
             git(main, "branch", branch)
+        git(base, "clone", "-q", "--bare", "remote.git", "fork.git")
+        git(main, "commit", "-q", "--allow-empty", "-m", "more"), git(main, "push", "-q")
+        git(main, "config", "core.hooksPath", ".githooks")
+        git(base, "clone", "-q", "remote.git", "ahead")
+        git(base / "ahead", "commit", "-q", "--allow-empty", "-m", "unreviewed")
+        git(base, "clone", "-q", "fork.git", "fork")
+        git(base / "fork", "remote", "add", "-f", "upstream", "../remote.git")
+        git(base / "fork", "merge", "-q", "--ff-only", "upstream/main")
+        git(base, "init", "-q", "-b", "main", "fresh")
+        git(base / "fresh", "commit", "-q", "--allow-empty", "-m", "init")
+        git(base / "fresh", "remote", "add", "origin", "../fork.git")
+        for name, switch in (("branched", ["-b", "mine"]), ("returned", ["-b", "topic"]), ("tracking", ["-b", "work", "origin/main"])):
+            git(base, "clone", "-q", "remote.git", name)
+            git(base / name, "checkout", "-q", *switch)
+            git(base / name, "commit", "-q", "--allow-empty", "-m", "work")
+        git(base / "branched", "push", "-q", "-u", "origin", "mine")
+        git(base / "returned", "checkout", "-q", "main")
+        git(base / "tracking", "config", "push.default", "upstream")
+        git(base, "clone", "-q", "--bare", "fork.git", "master.git"), git(base / "master.git", "branch", "-m", "main", "master")
+        git(base, "clone", "-q", "master.git", "master")
+        git(base / "master", "commit", "-q", "--allow-empty", "-m", "unreviewed")
+        for name in ("ahead", "fork", "fresh", "branched", "returned", "tracking", "master"):
+            cls.checkouts[name] = base / name
         for name in ("README.md", "src/app.py", "src/a.py"):
             write(cls.checkouts["feature"] / name, "changed\n")
         for name in NOTES:
@@ -107,6 +136,18 @@ class GuardCommandTests(unittest.TestCase):
         for command, message in self.verdicts("allowed"):
             with self.subTest(command=command):
                 self.assertIsNone(message)
+
+    def test_the_session_override_lets_new_commits_reach_main_but_not_a_force_push(self) -> None:
+        ahead, ready = str(self.checkouts["ahead"]), {"AITK_PR_READY": "1"}
+        git_guard.evaluate("git push origin main", ahead, ready)
+        with self.assertRaises(git_guard.Blocked):
+            git_guard.evaluate("git push --force origin main", ahead, ready)
+
+    def test_unsetting_a_hooks_path_that_is_gone_is_a_repair(self) -> None:
+        checkout = self.checkouts["ahead"]
+        git(checkout, "config", "core.hooksPath", ".husky-removed")
+        self.addCleanup(git, checkout, "config", "--unset", "core.hooksPath")
+        git_guard.evaluate("git config --unset core.hooksPath", str(checkout), {})
 
     def test_the_known_gaps_are_still_gaps(self) -> None:
         for command, message in self.verdicts("known_gaps"):

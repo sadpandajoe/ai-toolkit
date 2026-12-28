@@ -131,8 +131,9 @@ file first. A cleverer disguise is not a reason. The known gaps:
 
 - notes staged through a computed list (`git add $(git ls-files -o)`,
   `... | xargs git add`);
-- a force-push to main inside a loop, to a branch from a substitution or a
-  default (`${BASE:-main}`), or after a `cd` inside parentheses;
+- a push to main inside a loop, to a branch from a default (`${BASE:-main}`) or
+  from a variable that holds a substitution, or a force-push after a `cd` inside
+  parentheses;
 - hooks moved aside by hand, and pull request or branch changes made with
   `curl` or through API calls other than opening, readying and merging a pull
   request.
@@ -140,6 +141,11 @@ file first. A cleverer disguise is not a reason. The known gaps:
 Two harmless commands are blocked: one that prints backticks escaped in double
 quotes with `gh pr ready` or `gh pr merge` between them, and `git config
 core.hooksPath` on a directory the same command creates.
+
+A push to `main` or `master` blocks when it carries commits that no remote's
+`main` or `master` has. That leaves alone what has nothing to review: a push
+with nothing new, syncing a fork with its upstream, and the first push of a new
+repository.
 
 The guard's own git queries only read. They take from the command which
 repository and index to look at and nothing git would run, because a hook sees
