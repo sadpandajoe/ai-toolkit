@@ -373,12 +373,14 @@ def skip_options(wrapper: str, rest: list[str], effects: Effects, *, scan: bool 
 
 
 def drop_redirections(segment: list[str]) -> list[str]:
-    """A segment's words without its redirections (operator, target and fd)."""
+    """A segment's words without its redirections (operator, target and fd). An option is no
+    file name: the operator before it was quoted text (`-m ">" --no-verify`)."""
     words: list[str] = []
     index = 0
     while index < len(segment):
         token = segment[index]
-        if token in REDIRECTIONS:
+        option = token != "<<" and re.match(r"-[-\w]", "".join(segment[index + 1 : index + 2]))
+        if token in REDIRECTIONS and not option:
             index += 2
         elif index + 1 < len(segment) and segment[index + 1] in REDIRECTIONS and REDIRECTION_FD.fullmatch(token):
             index += 1
