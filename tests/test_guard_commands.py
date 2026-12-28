@@ -4,7 +4,9 @@
 command is run. `feature` is a branch one commit ahead of main, with local notes lying
 untracked in it; `main` is a checkout of main with nothing to push; `ahead` has a commit on
 main that no remote has; `fork` is a fork whose main is behind its upstream's; and `fresh`
-is a new repository that has pushed nothing yet.
+is a new repository that has pushed nothing yet. `branched` is a branch made from main, and
+`returned` a main checkout whose previous branch was `topic`. `master` is `ahead` where the
+branch is called master, and `tracking` a branch whose plain push goes to main.
 `blocked` are honest mistakes and shortcuts, `allowed` is ordinary work, and `known_gaps`
 are mistakes the guard misses, and `known_over_blocks` ordinary work it blocks, both accepted
 (docs/ARCHITECTURE.md). A verdict in that file changes only when the user agrees.
@@ -71,7 +73,18 @@ class GuardCommandTests(unittest.TestCase):
         git(base, "init", "-q", "-b", "main", "fresh")
         git(base / "fresh", "commit", "-q", "--allow-empty", "-m", "init")
         git(base / "fresh", "remote", "add", "origin", "../fork.git")
-        cls.checkouts.update({name: base / name for name in ("ahead", "fork", "fresh")})
+        for name, switch in (("branched", ["-b", "mine"]), ("returned", ["-b", "topic"]), ("tracking", ["-b", "work", "origin/main"])):
+            git(base, "clone", "-q", "remote.git", name)
+            git(base / name, "checkout", "-q", *switch)
+            git(base / name, "commit", "-q", "--allow-empty", "-m", "work")
+        git(base / "branched", "push", "-q", "-u", "origin", "mine")
+        git(base / "returned", "checkout", "-q", "main")
+        git(base / "tracking", "config", "push.default", "upstream")
+        git(base, "clone", "-q", "--bare", "fork.git", "master.git"), git(base / "master.git", "branch", "-m", "main", "master")
+        git(base, "clone", "-q", "master.git", "master")
+        git(base / "master", "commit", "-q", "--allow-empty", "-m", "unreviewed")
+        for name in ("ahead", "fork", "fresh", "branched", "returned", "tracking", "master"):
+            cls.checkouts[name] = base / name
         for name in ("README.md", "src/app.py", "src/a.py"):
             write(cls.checkouts["feature"] / name, "changed\n")
         for name in NOTES:
