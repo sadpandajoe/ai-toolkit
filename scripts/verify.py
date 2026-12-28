@@ -2,7 +2,8 @@
 """Run a check and record the tree it ran on, for the git guard's PR gate.
 
 Usage:
-  python3 <toolkit-root>/scripts/verify.py [--partial "<what CI still runs>"] -- COMMAND [ARG ...]
+  python3 <toolkit-root>/scripts/verify.py [--partial "<what CI still runs>"]
+                                      [--also-fails-on-main "<tests>"] -- COMMAND [ARG ...]
   python3 <toolkit-root>/scripts/verify.py --status
 
 Runs COMMAND in the current directory, streams its output, and appends a record
@@ -35,9 +36,11 @@ command on that exact tree passed (rules/universal.md). Run before or after
 committing: an uncommitted run counts once the commit holds exactly what was
 tested. `--status` says whether HEAD has a passing record.
 
-A failure the change did not cause stops blocking once the same command has
-failed with the same exit code on a clean commit of the remote's main, no older
-than the branch point, in this checkout. Another check still has to pass.
+A failure the change did not cause stops blocking once the same command failed
+with the same exit code on the clean commit where the branch left main, and it
+was then run here with `--also-fails-on-main "<tests>"`, which names the tests
+that fail in both. Another check still has to pass. The guard's message gives
+the commit; an exit of 124 or more is no test result and never counts.
 """
 
 from __future__ import annotations
@@ -226,9 +229,24 @@ def run_check(run: list[str]) -> int:
         raise
 
 
-def interrupt_once(_signum: int, _frame: object) -> None:
-    signal.signal(signal.SIGINT, signal.SIG_IGN)  # a second Ctrl-C must not stop the recording
+def hold_interrupts() -> None:
+    """Leave Ctrl-C pending, here and in the git processes that read the tree."""
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+
+
+def interrupt_check(_signum: int, _frame: object) -> None:
+    hold_interrupts()  # the next one must not stop the recording
     raise KeyboardInterrupt
+
+
+def release_interrupts(drop: bool) -> None:
+    """Take Ctrl-C again. One that came while recording ends verify now, unless it only
+    repeats the one that ended the check (`drop`)."""
+    if drop:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    elif signal.getsignal(signal.SIGINT) != signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
 
 
 def say(message: str) -> None:
@@ -293,8 +311,8 @@ def status(top: str) -> int:
         level = record.get("level", "strong")
         extra = f"; CI still runs: {record['left_to_ci']}" if record.get("left_to_ci") else ""
         print(f"verify: HEAD has a passing record ({level}): `{record['command']}`{extra}")
-        for command in verify_record.shared_failures(top, head, is_protected_path):
-            print(f"verify: `{command}` fails here and on main; the PR has to say which tests")
+        for run in verify_record.shared_failures(top, head, is_protected_path):
+            print(f"verify: `{run['command']}` fails here and at the branch point: {run['also_fails']}")
         return 0
     print(f"verify: HEAD has no passing record: {reason}", file=sys.stderr)
     return 1
@@ -306,6 +324,9 @@ def main(argv: list[str]) -> int:
         description="Run a check and record the tree it ran on, for the git guard's PR gate.",
     )
     parser.add_argument("--partial", metavar="WHAT_CI_RUNS", help="only related checks run here; name what CI still runs")
+    parser.add_argument(
+        "--also-fails-on-main", metavar="TESTS", help="this fails without the change too; name the tests that fail in both"
+    )
     parser.add_argument("--status", action="store_true", help="say whether HEAD has a passing record")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="-- COMMAND [ARG ...]")
     args = parser.parse_args(argv)
@@ -321,6 +342,8 @@ def main(argv: list[str]) -> int:
         parser.error("give the command to run after --")
     if args.partial is not None and not args.partial.strip():
         parser.error("--partial needs the checks CI still runs")
+    if args.also_fails_on_main is not None and not args.also_fails_on_main.strip():
+        parser.error("--also-fails-on-main needs the names of the tests that fail in both")
     lone = len(command) == 1 and not SEPARATORS & set(command[0])
     if (len(command) > 1 or lone) and first_word(command) in SHELL_ONLY:
         parser.error(
@@ -351,16 +374,18 @@ def main(argv: list[str]) -> int:
         shown = f"cd {shlex.quote(prefix)} && {shown}"
     missing = codes_of_a_missing_script(command)
     if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:
-        signal.signal(signal.SIGINT, interrupt_once)
+        signal.signal(signal.SIGINT, interrupt_check)
+    interrupted = False
     try:
         exit_code = run_check(run)
+        hold_interrupts()
     except OSError as error:
         say(f"verify: could not run {shown}: {error}; nothing recorded")
         return 127
     except KeyboardInterrupt:
-        exit_code = 130
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
+        exit_code, interrupted = 130, True
     if exit_code in missing or could_not_start(command, exit_code):
+        release_interrupts(drop=interrupted)
         # a typo is no failed check: recording it would block the tree until that typo passes
         say(f"verify: {shown} could not start (exit {exit_code}); nothing recorded")
         return exit_code
@@ -378,9 +403,11 @@ def main(argv: list[str]) -> int:
         base, before, shown, exit_code, level, (args.partial or "").strip(), not changed,
         untracked=untracked, created=created - created_tracked,
         branch=verify_record.git(top, "symbolic-ref", "--quiet", "--short", "HEAD"),
+        also_fails=(args.also_fails_on_main or "").strip(),
     )
     path = verify_record.append(top, record)
     exclude_record_directory(top)
+    release_interrupts(drop=interrupted)
 
     result = "PASS" if exit_code == 0 else f"FAIL (exit {exit_code})"
     where = base[:12] if base != verify_record.EMPTY_TREE else "an empty repository"

@@ -255,6 +255,7 @@ def new_record(
     untracked: set[str] | None = None,
     created: set[str] | None = None,
     branch: str | None = None,
+    also_fails: str = "",
 ) -> dict:
     return {
         "base": base,
@@ -265,6 +266,7 @@ def new_record(
         "exit": exit_code,
         "level": level,
         "left_to_ci": left_to_ci,
+        **({"also_fails": also_fails} if also_fails else {}),
         "stable": stable,
         "branch": (branch or "").strip(),
         "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -301,21 +303,29 @@ def _covers_with_extras(record: dict, committed: dict) -> bool:
     )
 
 
-def fails_on_main(top: str, target: str, failed: dict, records: list[dict]) -> bool:
-    """Whether the newest run of the same command on a clean commit of a remote's main failed
-    the same way, so `target` did not cause `failed`. The commit is no older than the point
-    where `target` left main: what was broken before that says nothing about its start."""
-    if failed["exit"] >= 126:
-        return False  # interrupted, killed or never started: not a test result
+def branch_point(top: str, target: str) -> str | None:
+    """The commit where `target` left the remotes' main: the nearest one, when a fork's or an
+    old release's main is further back. None when there is none, or `target` is on main."""
+    mains = git(top, "for-each-ref", "--format=%(refname)", *(f"refs/remotes/*/{name}" for name in ("main", "master", "HEAD")))
+    nearest = None
+    for main in (mains or "").split():
+        point = (git(top, "merge-base", target, main) or "").strip()
+        if point and (nearest is None or git(top, "merge-base", "--is-ancestor", nearest, point) is not None):
+            nearest = point
+    return None if nearest == commit(top, target) else nearest
+
+
+def is_test_result(exit_code: int) -> bool:
+    """Whether a failing exit code is the check's own: not a timeout (124), a program that
+    could not start, or one that was interrupted or killed."""
+    return 0 < exit_code < 124
+
+
+def failed_before(point: str | None, failed: dict, records: list[dict]) -> bool:
+    """Whether the newest run of `failed`'s command on the clean branch point failed the same way."""
     for record in reversed(records):
-        base = record["base"]
-        if record["command"] != failed["command"] or record["changes"]:
-            continue
-        mains = git(top, "for-each-ref", "--format=%(refname)", "--contains", base, "refs/remotes/*/main", "refs/remotes/*/master")
-        for main in (mains or "").split():
-            left = git(top, "merge-base", target, main)
-            if left and left.strip() != commit(top, target) and git(top, "merge-base", "--is-ancestor", left.strip(), base) is not None:
-                return record["exit"] == failed["exit"]
+        if record["command"] == failed["command"] and record["base"] == point and not record["changes"]:
+            return record["exit"] == failed["exit"] and is_test_result(failed["exit"])
     return False
 
 
@@ -334,22 +344,23 @@ def runs_on(top: str, target: str, skip: Skip, records: list[dict]) -> tuple[dic
         # A failure counts against this tree even when untracked files the commit
         # left out sat next to it: a leftover must not hide a newer failure.
         if committed == record["changes"] or (record["exit"] != 0 and _covers_with_extras(record, committed)):
-            newest.pop(record["command"], None)
             newest[record["command"]] = record
     return newest, cache
 
 
-def shared_failures(top: str, target: str, skip: Skip) -> list[str]:
-    """The commands that fail on `target`'s tree and on main."""
+def shared_failures(top: str, target: str, skip: Skip) -> list[dict]:
+    """The failed runs on `target`'s tree that `verdict` lets pass."""
     records = load(top)
-    runs = runs_on(top, target, skip, records)[0].values()
-    return [run["command"] for run in runs if run["exit"] != 0 and fails_on_main(top, target, run, records)]
+    runs = [run for run in runs_on(top, target, skip, records)[0].values() if run["exit"] != 0 and run.get("also_fails")]
+    point = branch_point(top, target) if runs else None
+    return [run for run in runs if failed_before(point, run, records)]
 
 
 def verdict(top: str, target: str, skip: Skip) -> tuple[bool, str, dict | None]:
     """Whether `target` has a passing record: (ok, reason when not, the passing record,
-    or the failed or unstable one that blocks it). A failure main shares blocks nothing,
-    but some other check still has to pass."""
+    or the failed or unstable one that blocks it). A failure blocks nothing when its run
+    names the tests that also fail on main (`also_fails`) and the same command failed at the
+    branch point, but some other check still has to pass."""
     records = load(top)
     if not records:
         return False, "no check has been recorded in this checkout", None
@@ -359,15 +370,16 @@ def verdict(top: str, target: str, skip: Skip) -> tuple[bool, str, dict | None]:
         mismatch = describe_mismatch(newest["changes"], changes.get(newest["base"]))
         ran = f"`{newest['command']}`" + (f" on branch `{newest['branch']}`" if newest.get("branch") else "")
         return False, f"no recorded check ran on this tree (the newest run, {ran}, differs: {mismatch})", None
-    passed = None
+    shared = shared_failures(top, target, skip) if any(run.get("also_fails") for run in runs.values()) else []
+    passed = []
     for record in runs.values():
+        if record in shared:
+            continue
         if record["exit"] != 0:
-            if fails_on_main(top, target, record, records):
-                continue
             return False, f"the newest run of `{record['command']}` on this tree failed (exit {record['exit']})", record
         if record.get("stable") is False:
             return False, f"`{record['command']}` changed files while it ran, so it did not check this tree", record
-        passed = record
-    if passed is None:
-        return False, "the only runs on this tree failed, on main too, so nothing has checked the change", None
-    return True, "", passed
+        passed.append(record)
+    if not passed:
+        return False, "the only runs on this tree fail on main too, so nothing has checked the change", None
+    return True, "", max(passed, key=records.index)

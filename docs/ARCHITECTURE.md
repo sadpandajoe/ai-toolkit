@@ -71,10 +71,13 @@ command runs, so `git commit ... && gh pr create` in one command is blocked:
 nothing has checked the commit it would make. The newest run of each
 command on that tree must have passed, so a failed run blocks the tree until
 that same command passes there or the tree changes. The exception is a failure
-the change didn't cause: it stops blocking once the newest run of that command
-on a clean commit of the remote's main, no older than the branch point, failed
-with the same exit code, and another check still has to pass. The exit code
-can't show whether the same tests failed, so the PR names them. A command whose first
+the change didn't cause. It stops blocking once the newest run of that command
+on the clean commit where the branch left the remote's main failed with the same
+exit code, and the command was then run on the branch with
+`--also-fails-on-main`, which names the tests that fail in both. An exit code
+can't show whether the same tests failed, so the names are a claim the record
+and the PR carry, and nothing is excused without one. Another check still has to
+pass. A command whose first
 word is no program on PATH and no builtin or keyword of bash (exit 126 or 127,
 no expansion in the word, no leading `PATH=`) records nothing; one that ran and
 then exited 126 or 127 is a failure. A plain command that names a script or
