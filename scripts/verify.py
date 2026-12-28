@@ -34,6 +34,10 @@ The git guard opens a PR (`gh pr create`) only when the newest record of every
 command on that exact tree passed (rules/universal.md). Run before or after
 committing: an uncommitted run counts once the commit holds exactly what was
 tested. `--status` says whether HEAD has a passing record.
+
+A failure the change did not cause stops blocking once the same command has
+failed with the same exit code on a clean commit of the remote's main, no older
+than the branch point, in this checkout. Another check still has to pass.
 """
 
 from __future__ import annotations
@@ -45,6 +49,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -221,6 +226,11 @@ def run_check(run: list[str]) -> int:
         raise
 
 
+def interrupt_once(_signum: int, _frame: object) -> None:
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # a second Ctrl-C must not stop the recording
+    raise KeyboardInterrupt
+
+
 def say(message: str) -> None:
     try:
         print(message, file=sys.stderr, flush=True)
@@ -283,6 +293,8 @@ def status(top: str) -> int:
         level = record.get("level", "strong")
         extra = f"; CI still runs: {record['left_to_ci']}" if record.get("left_to_ci") else ""
         print(f"verify: HEAD has a passing record ({level}): `{record['command']}`{extra}")
+        for command in verify_record.shared_failures(top, head, is_protected_path):
+            print(f"verify: `{command}` fails here and on main; the PR has to say which tests")
         return 0
     print(f"verify: HEAD has no passing record: {reason}", file=sys.stderr)
     return 1
@@ -338,6 +350,8 @@ def main(argv: list[str]) -> int:
     if prefix:
         shown = f"cd {shlex.quote(prefix)} && {shown}"
     missing = codes_of_a_missing_script(command)
+    if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:
+        signal.signal(signal.SIGINT, interrupt_once)
     try:
         exit_code = run_check(run)
     except OSError as error:
@@ -345,6 +359,7 @@ def main(argv: list[str]) -> int:
         return 127
     except KeyboardInterrupt:
         exit_code = 130
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     if exit_code in missing or could_not_start(command, exit_code):
         # a typo is no failed check: recording it would block the tree until that typo passes
         say(f"verify: {shown} could not start (exit {exit_code}); nothing recorded")

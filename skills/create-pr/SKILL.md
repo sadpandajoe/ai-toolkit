@@ -23,7 +23,10 @@ still runs>" -- <command>` (partial). A compound command goes in as one quoted
 argument (`verify.py -- "cd frontend && npm test"`); pipes, setup and cleanup go
 around it (`verify.py -- pytest 2>&1 | tail -20`). A run before the commit
 counts once the commit holds exactly what it tested; `verify.py --status`
-checks HEAD. Commit in an earlier command than `gh pr create`: the guard blocks
+checks HEAD. A failure the change didn't cause stops blocking once the same
+command has failed on `origin/main` in this checkout too (the block message says
+how) and another check passed; the test plan then names the tests that fail on
+both, and any that fail only here are the change's to fix. Commit in an earlier command than `gh pr create`: the guard blocks
 the two together.
 
 Anything risky should have had a `review`. A UI change needs its before and

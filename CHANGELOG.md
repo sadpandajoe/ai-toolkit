@@ -22,6 +22,11 @@
   failure into a pass. No override lifts it: when nothing meaningful can run,
   the user's agreement goes into a `--partial` record. The session-start hook
   warns when `SKIP_PR_GATE` is still set from v0.3, since it lifts nothing.
+- A failing check the change didn't cause no longer blocks a PR for good: it
+  stops counting once the same command fails with the same exit code on a clean
+  commit of the remote's main, and another check passes. The PR names the tests
+  that fail on both.
+- Holding Ctrl-C no longer stops `verify.py` from recording the interrupted run.
 - The git guard catches more honest mistakes: hooks or signing switched off by
   `HUSKY=0`, `LEFTHOOK=0`, `SKIP=` or `git config`, or by `--no-verify` on a
   merge or rebase; a force-push after switching to main, to a variable set to

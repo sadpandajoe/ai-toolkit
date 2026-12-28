@@ -70,7 +70,11 @@ what was tested, and any edit in between does not. The guard looks before the
 command runs, so `git commit ... && gh pr create` in one command is blocked:
 nothing has checked the commit it would make. The newest run of each
 command on that tree must have passed, so a failed run blocks the tree until
-that same command passes there or the tree changes. A command whose first
+that same command passes there or the tree changes. The exception is a failure
+the change didn't cause: it stops blocking once the newest run of that command
+on a clean commit of the remote's main, no older than the branch point, failed
+with the same exit code, and another check still has to pass. The exit code
+can't show whether the same tests failed, so the PR names them. A command whose first
 word is no program on PATH and no builtin or keyword of bash (exit 126 or 127,
 no expansion in the word, no leading `PATH=`) records nothing; one that ran and
 then exited 126 or 127 is a failure. A plain command that names a script or

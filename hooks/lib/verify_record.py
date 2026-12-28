@@ -37,7 +37,6 @@ KEEP = 200  # runs; a failure ages out only after this many later runs
 KEEP_BASES = 20
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 TIMEOUT_SECONDS = 15
-LEVELS = ("strong", "partial")
 
 Skip = Callable[[str], bool]
 
@@ -302,13 +301,28 @@ def _covers_with_extras(record: dict, committed: dict) -> bool:
     )
 
 
-def verdict(top: str, target: str, skip: Skip) -> tuple[bool, str, dict | None]:
-    """Whether `target` has a passing record: (ok, reason when not, the passing record,
-    or the failed or unstable one that blocks it)."""
-    records = load(top)
-    if not records:
-        return False, "no check has been recorded in this checkout", None
-    matching = []
+def fails_on_main(top: str, target: str, failed: dict, records: list[dict]) -> bool:
+    """Whether the newest run of the same command on a clean commit of a remote's main failed
+    the same way, so `target` did not cause `failed`. The commit is no older than the point
+    where `target` left main: what was broken before that says nothing about its start."""
+    if failed["exit"] >= 126:
+        return False  # interrupted, killed or never started: not a test result
+    for record in reversed(records):
+        base = record["base"]
+        if record["command"] != failed["command"] or record["changes"]:
+            continue
+        mains = git(top, "for-each-ref", "--format=%(refname)", "--contains", base, "refs/remotes/*/main", "refs/remotes/*/master")
+        for main in (mains or "").split():
+            left = git(top, "merge-base", target, main)
+            if left and left.strip() != commit(top, target) and git(top, "merge-base", "--is-ancestor", left.strip(), base) is not None:
+                return record["exit"] == failed["exit"]
+    return False
+
+
+def runs_on(top: str, target: str, skip: Skip, records: list[dict]) -> tuple[dict[str, dict], dict[str, dict | None]]:
+    """The newest run of each command on `target`'s tree, and what `target` changes from each
+    base a record started from."""
+    newest: dict[str, dict] = {}
     cache: dict[str, dict | None] = {}
     for record in records:
         base = record["base"]
@@ -317,23 +331,43 @@ def verdict(top: str, target: str, skip: Skip) -> tuple[bool, str, dict | None]:
         committed = cache[base]
         if committed is None:
             continue
-        if committed == record["changes"]:
-            matching.append(record)
-        elif record["exit"] != 0 and _covers_with_extras(record, committed):
-            # A failure counts against this tree even when untracked files the commit
-            # left out sat next to it: a leftover must not hide a newer failure.
-            matching.append(record)
-    if not matching:
+        # A failure counts against this tree even when untracked files the commit
+        # left out sat next to it: a leftover must not hide a newer failure.
+        if committed == record["changes"] or (record["exit"] != 0 and _covers_with_extras(record, committed)):
+            newest.pop(record["command"], None)
+            newest[record["command"]] = record
+    return newest, cache
+
+
+def shared_failures(top: str, target: str, skip: Skip) -> list[str]:
+    """The commands that fail on `target`'s tree and on main."""
+    records = load(top)
+    runs = runs_on(top, target, skip, records)[0].values()
+    return [run["command"] for run in runs if run["exit"] != 0 and fails_on_main(top, target, run, records)]
+
+
+def verdict(top: str, target: str, skip: Skip) -> tuple[bool, str, dict | None]:
+    """Whether `target` has a passing record: (ok, reason when not, the passing record,
+    or the failed or unstable one that blocks it). A failure main shares blocks nothing,
+    but some other check still has to pass."""
+    records = load(top)
+    if not records:
+        return False, "no check has been recorded in this checkout", None
+    runs, changes = runs_on(top, target, skip, records)
+    if not runs:
         newest = records[-1]
-        mismatch = describe_mismatch(newest["changes"], cache.get(newest["base"]))
+        mismatch = describe_mismatch(newest["changes"], changes.get(newest["base"]))
         ran = f"`{newest['command']}`" + (f" on branch `{newest['branch']}`" if newest.get("branch") else "")
         return False, f"no recorded check ran on this tree (the newest run, {ran}, differs: {mismatch})", None
-    newest_per_command: dict[str, dict] = {}
-    for record in matching:
-        newest_per_command[record["command"]] = record
-    for record in newest_per_command.values():
+    passed = None
+    for record in runs.values():
         if record["exit"] != 0:
+            if fails_on_main(top, target, record, records):
+                continue
             return False, f"the newest run of `{record['command']}` on this tree failed (exit {record['exit']})", record
         if record.get("stable") is False:
             return False, f"`{record['command']}` changed files while it ran, so it did not check this tree", record
-    return True, "", matching[-1]
+        passed = record
+    if passed is None:
+        return False, "the only runs on this tree failed, on main too, so nothing has checked the change", None
+    return True, "", passed

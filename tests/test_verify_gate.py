@@ -77,6 +77,10 @@ class VerifyGateTests(unittest.TestCase):
             args, cwd=cwd or self.repo, env={**clean_env(), **(env or {})}, capture_output=True, text=True, check=False
         )
 
+    def verify_status(self) -> str:
+        done = subprocess.run([sys.executable, str(VERIFY), "--status"], cwd=self.repo, env=clean_env(), capture_output=True, text=True)
+        return done.stdout + done.stderr
+
     def gate(self, command: str = CREATE, env: dict[str, str] | None = None, cwd: Path | None = None) -> str | None:
         """The block message, or None when the guard allows the command."""
         try:
@@ -298,6 +302,74 @@ class VerifyGateTests(unittest.TestCase):
         self.assert_blocked("sh -c 'exit 3'")
         self.verify("false")
         self.assert_blocked("failed")
+
+    def branch_off_a_broken_main(self) -> str:
+        """A feature commit on top of a main whose suite is broken; returns the branch point."""
+        self.write("suite", "x is broken\n")
+        self.commit("suite")
+        self.git("commit", "-q", "--allow-empty", "-m", "later on main")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.write("app.py", "print('two')\n")
+        self.commit("app.py")
+        return self.git("rev-parse", "HEAD~1").strip()
+
+    def run_on(self, revision: str, *command: str) -> None:
+        self.git("switch", "-q", "--detach", revision)
+        self.verify(*command)
+        self.git("switch", "-q", "feature")
+
+    def test_a_failure_main_shares_stops_blocking_once_both_runs_are_recorded(self) -> None:
+        check = "grep -q fixed suite"
+        self.branch_off_a_broken_main()
+        self.verify(check)
+        self.verify("true")
+        self.assert_blocked("failed (exit 1)", "git switch --detach origin/main")
+        self.run_on("origin/main", check)
+        self.assertIsNone(self.gate())
+        status = self.verify_status()
+        self.assertIn(f"`{check}` fails here and on main", status)
+
+    def test_a_shared_failure_alone_is_no_check_of_the_change(self) -> None:
+        check = "grep -q fixed suite"
+        self.branch_off_a_broken_main()
+        self.verify(check)
+        self.run_on("origin/main", check)
+        self.assert_blocked("the only runs on this tree failed, on main too", "<command>")
+
+    def test_only_a_comparable_failure_on_main_excuses_one(self) -> None:
+        check = "grep -q fixed suite"
+        base = self.branch_off_a_broken_main()
+        self.verify(check)
+        self.verify("true")
+        # another command, a different exit code, and a commit that never was on main
+        self.run_on("origin/main", "false")
+        self.run_on("origin/main", "grep -q fixed no-such-file")
+        self.git("switch", "-q", "-c", "side", base)
+        self.git("commit", "-q", "--allow-empty", "-m", "not on main")
+        self.verify(check)
+        # a main from before the branch point says nothing about the main the branch started from
+        self.git("switch", "-q", "feature")
+        self.run_on(f"{base}~1", check)
+        self.assert_blocked("failed (exit 1)")
+        # main's failure counts, until a newer run there passes
+        self.run_on("origin/main", check)
+        self.assertIsNone(self.gate())
+        self.git("switch", "-q", "--detach", "origin/main")
+        self.write("suite", "fixed\n")
+        self.commit("suite")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.verify(check)
+        self.git("switch", "-q", "feature")
+        self.assert_blocked("failed (exit 1)")
+
+    def test_an_interrupted_run_on_main_excuses_nothing(self) -> None:
+        self.branch_off_a_broken_main()
+        self.verify("true")
+        for revision in ("feature", "origin/main"):
+            self.git("switch", "-q", "--detach", revision)
+            self.verify("sh", "-c", "exit 130")
+        self.git("switch", "-q", "feature")
+        self.assert_blocked("failed (exit 130)")
 
     def test_a_pass_after_a_fail_of_the_same_command_opens_the_pr(self) -> None:
         self.write("flag", "fail\n")
@@ -754,6 +826,28 @@ class VerifyGateTests(unittest.TestCase):
     def test_a_closed_stderr_does_not_change_the_exit_code(self) -> None:
         script = f"{shlex.quote(sys.executable)} {shlex.quote(str(VERIFY))} -- python3 app.py 2>&1 | true; exit ${{PIPESTATUS[0]}}"
         self.assertEqual(0, subprocess.run(["bash", "-c", script], cwd=self.repo, env=clean_env(), check=False).returncode)
+
+    def test_more_interrupts_do_not_lose_the_record(self) -> None:
+        started = self.repo.parent / "started"
+        self.write("wait.py", f"import pathlib, time\npathlib.Path({str(started)!r}).touch()\ntime.sleep(20)\n")
+        for stdout in (subprocess.PIPE, subprocess.DEVNULL):
+            with self.subTest(stdout=stdout):
+                (self.repo / ".ai-toolkit" / "verify.json").unlink(missing_ok=True)
+                run = subprocess.Popen(
+                    [sys.executable, str(VERIFY), "--", "python3", "wait.py"], cwd=self.repo, env=clean_env(),
+                    stdout=stdout, stderr=subprocess.DEVNULL, start_new_session=True,
+                )
+                until = time.monotonic() + 15
+                while not started.exists() and time.monotonic() < until:
+                    time.sleep(0.01)
+                while run.poll() is None and time.monotonic() < until:  # Ctrl-C held down
+                    os.killpg(run.pid, signal.SIGINT)
+                    time.sleep(0.005)
+                self.assertEqual(130, run.wait(timeout=5))
+                if run.stdout:
+                    run.stdout.close()
+                started.unlink()
+                self.assertEqual([130], [record["exit"] for record in verify_record.load(str(self.repo))])
 
     def test_an_interrupt_ends_the_check_and_records_a_failure(self) -> None:
         self.write("wait.py", "import os, time\nprint(os.getpid(), flush=True)\ntime.sleep(60)\n")

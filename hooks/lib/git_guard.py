@@ -1480,8 +1480,10 @@ VERIFY_REMEDY_RUN = (
 )
 VERIFY_REMEDY_FAILED = (
     "Only a pass of that same command on this tree clears it; a different command does not. Fix "
-    "what fails and run it again through `python3 {script} -- <command>`; if the command itself "
-    "is wrong, stop and tell the user, who can open the PR from their own terminal, where this "
+    "what fails and run it again through `python3 {script} -- <command>`. If the same tests fail "
+    "without your change, show it: commit, `git switch --detach origin/main`, run that same command "
+    "through the script, and `git switch -`; once main's run fails with the same exit code this one "
+    "stops blocking, and the PR says which tests fail on both. If the command itself is wrong, stop and tell the user, who can open the PR from their own terminal, where this "
     "hook does not run."
 )
 VERIFY_REMEDY_UNSTABLE = (
