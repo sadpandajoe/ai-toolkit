@@ -125,8 +125,36 @@ class CliTests(unittest.TestCase):
         self.assertEqual(1, result.returncode)
         self.assertIn("does not count as one", result.stderr)
 
-    def test_deep_is_always_xhigh(self) -> None:
-        self.assertEqual(2, self.run_script(self.repo(), "--dry-run", "--deep", "--effort", "high").returncode)
+    def test_effort_and_budget_reach_the_command(self) -> None:
+        repo = self.repo()
+        (repo / "a.txt").write_text("two\n")
+        models = second_opinion.MODELS["claude"]
+        for flags, model, effort, budget in (
+            ([], models["standard"], "high", "5"),
+            (["--effort", "xhigh"], models["standard"], "xhigh", "15"),
+            (["--deep"], models["deep"], "xhigh", "15"),
+        ):
+            with self.subTest(flags=flags):
+                result = self.run_script(repo, "--dry-run", "--via", "claude", *flags)
+                self.assertIn(f"--model {model} --effort {effort} ", result.stdout)
+                self.assertIn(f"--max-budget-usd {budget} ", result.stdout)
+        refused = self.run_script(repo, "--dry-run", "--via", "claude", "--deep", "--effort", "high")
+        self.assertEqual(2, refused.returncode)
+        self.assertIn("always runs at xhigh", refused.stderr)
+
+    def test_the_effort_reaches_a_real_run(self) -> None:
+        repo = self.repo()
+        (repo / "a.txt").write_text("two\n")
+        fake = repo / "bin" / "claude"
+        fake.parent.mkdir()
+        fake.write_text('#!/bin/sh\ncat > /dev/null\necho "$@"\n')
+        fake.chmod(0o755)
+        env = {**os.environ, "PATH": f"{fake.parent}:{os.environ['PATH']}"}
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--via", "claude", "--effort", "xhigh"],
+            cwd=repo, env=env, text=True, capture_output=True, check=False,
+        )
+        self.assertIn("--effort xhigh", result.stdout)
 
     def test_file_mode_takes_no_paths(self) -> None:
         repo = self.repo()
