@@ -30,11 +30,21 @@ says how) and another check passed; the test plan then names the tests that
 fail on both, and any that fail only here are the change's to fix. Commit in an
 earlier command than `gh pr create`: the guard blocks the two together.
 
+The evidence has to hold up, whichever model did the work:
+- the checks ran on this tree and, when behavior changes, at least one of them
+  fails without the change;
+- for a bug fix, the test reproduced the reported bug, failed before the fix for
+  that reason, and passed after without being edited;
+- for a UI change, there are before and after screenshots of the same state, plus
+  a video with screenshots of its key steps when something moves or the flow
+  takes several steps;
+- you read the output and looked at the pictures, and they show what the PR
+  claims. An exit code or a file name shows neither.
+
 Decide whether the change is risky, as the `review` skill defines it, and get
-the review that calls for. A UI change needs its before and after screenshots
-or video in hand; capture them with the `test-pr` skill. `gh` cannot upload
-images, so list the media files under the test plan and tell the user to drag
-them in, unless the repository has another convention.
+the review that calls for. Capture UI evidence with the `test-pr` skill. `gh`
+cannot upload images, so list the media files under the test plan and tell the
+user to drag them in, unless the repository has another convention.
 
 ## Title
 

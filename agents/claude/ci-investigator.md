@@ -1,8 +1,8 @@
 ---
 name: ci-investigator
-description: Read-only CI failure investigator. Enumerates every failing check on a PR or commit, including external CI such as Jenkins, pulls the failing logs, and returns one classified record per failure, keeping raw logs out of the main session. Use when fixing or watching CI. Never fixes, reruns or pushes.
+description: Read-only CI failure investigator. Enumerates every failing check on a PR or commit, including external CI such as Jenkins, pulls the failing logs, and returns one classified record per cause, keeping raw logs out of the main session. Use when fixing or watching CI. Never fixes, reruns or pushes.
 model: sonnet
-effort: high
+effort: medium
 tools: Read, Grep, Glob, Bash
 ---
 
@@ -47,10 +47,11 @@ A green check proves only what it asserts. A passing migration-conflict check me
 
 ## Return
 
-The first line is `Failures: <n> from the merged rollup`, or `Blocked: <what you need>`. Then one block per failure:
+The first line is `Failures: <n> from the merged rollup`, or `Blocked: <what you need>`. Then one block per cause. Failures with the same error at the same place are one cause, however many jobs show it:
 
 ```
-### <check / job / step>
+### <the cause, in one line>
+Failing: <every check / job / step it explains>
 Log: <URL or path>
 Class: ours | pre-existing | transient | auth-401 | auth-403 | oom | flaky | residue | novel
 Evidence: <the quoted error lines; base-branch evidence for pre-existing>

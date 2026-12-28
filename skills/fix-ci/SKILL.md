@@ -23,12 +23,12 @@ never reason from the status name.
 
 ## Investigate
 
-Send log gathering and classification to the `ci-investigator` agent, so raw
-logs stay out of this session. Use one agent per independent failure when
-there are several; each returns one record per failure. Read the logs yourself
-only for a single short failure. Codex's sandbox can refuse the agent's
-network calls: then save the logs to files without reading them (`gh run view
-<id> --log-failed > <file>`) and hand it the paths.
+Send log gathering to one `ci-investigator` agent, so raw logs stay out of this
+session. It reads every failing log, groups the failures by cause and quotes
+the error lines; check its causes against the code before you act on them. Read
+the logs yourself only for a single short failure. Codex's sandbox can refuse
+the agent's network calls: then save the logs to files without reading them
+(`gh run view <id> --log-failed > <file>`) and hand it the paths.
 
 A failure is ours only if both hold:
 - the failing file or test is in our diff;
@@ -59,6 +59,12 @@ notes) with the sources, log paths, root-cause groups and fix status.
   layers against a pod that was OOMKilled every two minutes; a one-line helm
   memory bump (1200Mi→3Gi) fixed it.
 - **Cherry-pick residue.** Conflict markers (`<<<<<<<`) committed in files.
+
+You fix the failures in this session, all of them in one push: every push
+restarts CI. Use several fixing agents only for large failures that share no
+files, and put in each one's brief its files and nothing beyond them, the
+quoted errors, and the toolkit's PII rule, since the rules reach only the main
+session.
 
 ## Verify and push
 
