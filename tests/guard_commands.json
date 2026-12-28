@@ -225,7 +225,15 @@
    "git add README.md && git commit -m x && git push origin HEAD:main",
    "git checkout main && git merge feature && git push",
    "git switch -q main && git merge --squash feature && git commit -m x && git push origin main",
-   "git push -u origin HEAD:refs/heads/main 2>&1 | tail -3"
+   "git push -u origin HEAD:refs/heads/main 2>&1 | tail -3",
+   "HUSKY=0 git am fix.patch",
+   "git commit -m '>' --no-verify",
+   "env -i A=1 /bin/sh -c \"echo \\`git push --force origin main\\`\"",
+   "sudo -n nice -n 5 bash -c \"echo \\`git push --force origin main\\`\"",
+   "stdbuf -oL bash -c \"echo \\`git push --force origin main\\`\"",
+   "sudo -u deploy bash -c \"echo \\`git push --force origin main\\`\"",
+   "git checkout main 2>&1 && git merge feature && git push",
+   "git checkout main && cd src && git push -f"
   ],
   "main": [
    "git push --force",
@@ -246,7 +254,24 @@
    "git merge feature && git push",
    "git cherry-pick topic && git push origin main",
    "git push --force origin \"$(git branch --show-current)\"",
-   "git push --force origin $(git branch --show-current)"
+   "git push --force origin $(git branch --show-current)",
+   "git push -f 2>&1 | tail -3",
+   "git -C \"$(git rev-parse --show-toplevel)\" push --force",
+   "git branch -m topic topic2 && git push --force",
+   "git commit -am x && git checkout README.md && git push",
+   "git revert HEAD --no-edit && git push",
+   "git am fix.patch && git push",
+   "git commit -am x && git push origin @:main",
+   "git commit -am x && git push origin refs/heads/main",
+   "git checkout feature && git push origin HEAD:main",
+   "git checkout feature && git checkout -b y && git push origin HEAD:main",
+   "git commit -am x && git checkout -b tmp && git push origin HEAD:main",
+   "git push --force origin \"$(git symbolic-ref --short HEAD)\"",
+   "git push --force origin `git branch --show-current`",
+   "cd src && git commit -am x && cd .. && git push",
+   "cd src && git commit -am x && git -C .. push",
+   "git commit -am x && git checkout -- $FILE && git push",
+   "git checkout -b y feature && git push origin HEAD:main"
   ],
   "ahead": [
    "git push",
@@ -254,7 +279,30 @@
    "git push origin HEAD",
    "git push -u origin main",
    "git pull --rebase && git push",
-   "git push origin main --follow-tags"
+   "git push origin main --follow-tags",
+   "git push 2>&1 | tail -3",
+   "git push > /tmp/push.log 2>&1",
+   "git push origin 2>/dev/null",
+   "git push &> /tmp/push.log",
+   "git push origin main --tags"
+  ],
+  "returned": [
+   "git checkout topic && git checkout - && git push -f",
+   "git checkout -b tmp && git checkout - && git push -f",
+   "git checkout topic && git rebase main && git checkout - && git merge topic && git push",
+   "git checkout -q - && git checkout -q - && git push -f"
+  ],
+  "branched": [
+   "git checkout - && git push -f",
+   "git switch - && git merge mine && git push"
+  ],
+  "tracking": [
+   "git push"
+  ],
+  "master": [
+   "git push",
+   "git push origin master",
+   "git push -f origin master"
   ]
  },
  "allowed": {
@@ -633,7 +681,11 @@
    "gh api -X DELETE repos/o/r/pulls/5/ccr/auto_merge",
    "git push --dry-run origin HEAD:main",
    "git push origin main",
-   "time ./build.sh && git commit -m 'docs: why `git push --force` is blocked'"
+   "time ./build.sh && git commit -m 'docs: why `git push --force` is blocked'",
+   "time python eval/run.py && git commit -m 'docs: why `git push --force` is blocked'",
+   "command -v zsh >/dev/null && git commit -m 'docs: why `git push --force` is blocked'",
+   "git commit -m \"$(cat <<'EOF'\nfix: follow the branch\n\nThe guard reads `git push 2>&1` as a push.\ncommand text is the only source the hook reads\nEOF\n)\"",
+   "git checkout main && git push"
   ],
   "main": [
    "git push",
@@ -658,14 +710,28 @@
    "git commit -am x && git push --dry-run",
    "git tag v1 && git push --tags",
    "git push origin v1.0.0",
-   "git commit -am x && git push origin HEAD:refs/heads/fix/x"
+   "git commit -am x && git push origin HEAD:refs/heads/fix/x",
+   "git checkout -B new && git commit -am x && git push -u origin HEAD",
+   "git checkout --track origin/feature && git push --force-with-lease",
+   "git cherry-pick --abort; git push",
+   "git checkout -b tmp && git commit -am x && git checkout main && git push",
+   "git config --unset user.signingkey",
+   "git push 2>&1 | tail -3",
+   "git switch -c new && git commit -am x && git push -u origin HEAD",
+   "git switch -C new && git commit -am x && git push -u origin HEAD",
+   "git switch --create new && git commit -am x && git push -u origin HEAD",
+   "git switch --force-create new && git commit -am x && git push -u origin HEAD"
   ],
   "ahead": [
    "git push --tags",
    "git checkout -b fix && git push -u origin fix",
    "git push origin HEAD:fix",
    "git push origin main:fix/main",
-   "git branch fix && git reset --hard origin/main && git push -u origin fix"
+   "git branch fix && git reset --hard origin/main && git push -u origin fix",
+   "git push -n",
+   "git branch -m fix && git push -u origin HEAD",
+   "git branch --move fix && git push -u origin HEAD",
+   "git checkout feature && git push --force-with-lease"
   ],
   "fork": [
    "git push origin main",
@@ -678,6 +744,23 @@
    "git push -u origin main",
    "git branch -M main && git push -u origin main",
    "git add . && git commit -m 'first' && git push -u origin main"
+  ],
+  "returned": [
+   "git checkout - && git push -f",
+   "git checkout topic && git checkout -b z && git checkout - && git push -f"
+  ],
+  "branched": [
+   "git checkout main && git pull && git checkout - && git rebase main && git push --force-with-lease",
+   "git checkout main && git pull && git checkout - && git merge main && git push",
+   "git checkout main && git pull && git checkout mine 2>&1 && git push -f",
+   "git checkout main && git pull && git checkout -q - && git push -f"
+  ],
+  "tracking": [
+   "git push origin work"
+  ],
+  "master": [
+   "git push origin HEAD~1:master",
+   "git push origin HEAD:fix"
   ]
  },
  "known_gaps": {
