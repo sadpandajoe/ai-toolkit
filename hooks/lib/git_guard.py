@@ -1500,6 +1500,12 @@ VERIFY_REMEDY_FAILED = (
     "is wrong, stop and tell the user, who can open the PR from their own terminal, where this "
     "hook does not run."
 )
+VERIFY_REMEDY_SHARED = (
+    " If the same tests fail without your change, record that: with nothing uncommitted, `git switch "
+    "--detach {point}`, run the same command through the script, and go back with `git switch {back}`; "
+    "then run it here with `--also-fails-on-main \"<those tests>\"` and name them in the PR. Compare "
+    "the two outputs first: a test that fails only here is yours to fix."
+)
 VERIFY_REMEDY_UNSTABLE = (
     "Only a run of that same command that leaves the files as they were clears this tree; a "
     "different command does not. Run it again through `python3 {script} -- <command>`; if it "
@@ -1563,8 +1569,13 @@ def require_verified(workdir: str, heads: list[str]) -> None:
     pending = uncommitted(top, target)
     if pending:
         raise refuse(reason, VERIFY_REMEDY_UNCOMMITTED, paths=verify_record.listing(pending))
+    if record is not None and record["exit"] == 0:
+        raise refuse(reason, VERIFY_REMEDY_UNSTABLE)
     if record is not None:
-        raise refuse(reason, VERIFY_REMEDY_FAILED if record["exit"] != 0 else VERIFY_REMEDY_UNSTABLE)
+        point = verify_record.branch_point(top, target) if verify_record.is_test_result(record["exit"]) else None
+        back = (verify_record.git(top, "symbolic-ref", "--quiet", "--short", "HEAD") or f"--detach {target[:12]}").strip()
+        shared = VERIFY_REMEDY_SHARED if point else ""
+        raise refuse(reason, VERIFY_REMEDY_FAILED + shared, point=(point or "")[:12], back=back)
     raise refuse(reason, VERIFY_REMEDY_RUN)
 
 
