@@ -7,27 +7,28 @@ description: Push the current feature branch and open a draft GitHub PR with a h
 
 Invoking this skill authorizes pushing the current feature branch and opening
 one **draft** PR for it, never from `main`. If the branch already has an open
-PR (`gh pr view --json number,url,isDraft`), reuse it as it is: never run
-`gh pr ready` or `gh pr edit` on it. A ready (non-draft) PR, reviewers and
-merging are the user's to do: the git guard allows them only when the user
-started the session with `AITK_PR_READY=1`, and blocks a command that sets
-it.
+PR (`gh pr view --json number,url,isDraft,author`), reuse it. When it is the
+user's own draft, correct with `gh pr edit` what the new commits made wrong in
+its title and body, and keep what a person added; any other PR's text stays as
+it is. Marking a PR ready, reviewers and merging are the user's to do: the git
+guard allows them only when the user started the session with
+`AITK_PR_READY=1`, and blocks a command that sets it.
 
 ## Before opening
 
 The git guard blocks `gh pr create` until `<toolkit-root>/scripts/verify.py`
 has recorded a passing check on the exact tree being opened. Run the change's
 failing or acceptance command through it, `verify.py -- <command>` (strong),
-or, when only related checks can run here, `verify.py --partial "<what CI
-still runs>" -- <command>` (partial). A compound command goes in as one quoted
-argument (`verify.py -- "cd frontend && npm test"`); pipes, setup and cleanup go
-around it (`verify.py -- pytest 2>&1 | tail -20`). A run before the commit
+or, when only related checks can run here, `verify.py --partial "<what CI still
+runs>" -- <command>` (partial). A compound command goes in as one quoted
+argument (`verify.py -- "cd frontend && npm test"`); pipes, setup and cleanup
+go around it (`verify.py -- pytest 2>&1 | tail -20`). A run before the commit
 counts once the commit holds exactly what it tested; `verify.py --status`
 checks HEAD. A failure the change didn't cause stops blocking once the same
-command has failed on `origin/main` in this checkout too (the block message says
-how) and another check passed; the test plan then names the tests that fail on
-both, and any that fail only here are the change's to fix. Commit in an earlier command than `gh pr create`: the guard blocks
-the two together.
+command has failed on `origin/main` in this checkout too (the block message
+says how) and another check passed; the test plan then names the tests that
+fail on both, and any that fail only here are the change's to fix. Commit in an
+earlier command than `gh pr create`: the guard blocks the two together.
 
 Anything risky should have had a `review`. A UI change needs its before and
 after screenshots or video in hand; capture them with the `test-pr` skill.
@@ -73,8 +74,10 @@ Re-read the title and body for PII:
 - reporter identity;
 - credentials, including in repro snippets.
 
-The rule holds in private repositories too. If the scrub rewrote anything,
-show the rewrite and wait for confirmation. Otherwise go ahead:
+The rule holds in private repositories too. Take out what you find, open the
+draft, and tell the user what you removed. Commits are different: a credential
+or customer name in one is published by the push, and editing the PR text does
+not take it back, so stop before pushing and tell the user.
 
 ```bash
 git push -u origin HEAD

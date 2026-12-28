@@ -62,9 +62,9 @@ notes) with the sources, log paths, root-cause groups and fix status.
 
 ## Verify and push
 
-Push only after the local command closest to the failing CI step passes.
-When the failing check can't run locally, present the fix and ask before
-pushing, so CI can verify it.
+Push only after the local command closest to the failing CI step passes. When
+the failing check can't run locally, CI is the check: run what related checks
+you can, push, and say that the fix is untested here and why.
 
 A new commit is the default; amending needs the user's go-ahead. On a cherry-pick branch
 (`git log --grep="cherry picked from commit"`), the amend target is the picked
