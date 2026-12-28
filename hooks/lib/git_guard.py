@@ -1704,11 +1704,15 @@ def evaluate(command: str, cwd: str, environ: dict[str, str]) -> None:
 
     actions: list[dict] = []
     places: dict[str, dict] = {}  # what the command has done so far in each checkout
+    tops: dict[str, str] = {}  # the checkout each directory is in, asked once
     main_names = set(MAIN_ASSIGNMENT.findall(command))
     for action in parse_git_actions(tokens, cwd):
         subcommand = action.get("subcommand")
-        top = (git_output(action, ["rev-parse", "--show-toplevel"]) or "").strip()
-        place = places.setdefault(top or action["workdir"], {})
+        repository = [(name, value) for name, value in action.get("env", {}).items() if name in REPOSITORY_VARIABLES]
+        where = str((git_base(action), repository))
+        if where not in tops:
+            tops[where] = (git_output(action, ["rev-parse", "--show-toplevel"]) or "").strip() or action["workdir"]
+        place = places.setdefault(tops[where], {})
         if subcommand in {"checkout", "switch", "branch"}:
             landed = follow_switch(action, place)
             if landed:
