@@ -40,10 +40,9 @@ login page is normal; moving login to OAuth2 is risky.
 | Risky | `reviewer` and a second opinion, without asking |
 | The user asked for a review | What they asked for |
 
-A bug fix's evidence holds up when its test reproduced the reported bug, failed
-before the fix for that reason, and passed after without being edited. Work
-that looked normal and turns out risky, to you or to its reviewer, gets the
-second opinion at that point, once.
+Evidence holds up when it meets the bar in the `create-pr` skill. Work that
+looked normal and turns out risky, to you or to its reviewer, gets the second
+opinion at that point, once.
 
 - **The `reviewer` agent** can't run commands. Give it the diff, the changed
   files' paths, the check results and any acceptance criteria; for a bug fix,
@@ -88,9 +87,10 @@ everything and the fixer holds the line:
 - **Three rounds of review and fix, then replan once.** Replan sooner when the
   same kind of finding comes back. A fresh agent gets the problem and what each
   attempt ran into, not your conclusions, and proposes a different approach,
-  which gets three rounds of its own. If those run out, stop and bring the user
-  what was learned and the options. A plan that changes the scope or something
-  the user approved goes to them first.
+  which gets three rounds of its own. In Claude Code that agent runs on Opus or
+  a larger model. Keep the count in local notes (`handoff`). If those run out,
+  stop and bring the user what was learned and the options. A plan that changes
+  the scope or something the user approved goes to them first.
 
 ## Someone else's PR
 

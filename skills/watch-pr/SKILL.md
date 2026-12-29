@@ -45,9 +45,11 @@ change:
 - **Transient Actions failure:** `gh run rerun <run-id> --failed`, at most
   twice per run ID; after that, treat it as real. An external status context
   can't be rerun from here: report a transient one and wait, or escalate.
-- **Failure this PR caused:** fix it as `fix-ci` would, verify, push, and
-  reset the streak. A fix that needs a rebase or force-push goes to the user
-  instead.
+- **Failure this PR caused:** fix it as `fix-ci` would, run its check through
+  `<toolkit-root>/scripts/verify.py -- <command>`, push, and reset the streak.
+  The PR gate stops an untested tree only when a PR opens, so on later pushes
+  this is the only record. A fix that needs a rebase or force-push goes to the
+  user instead.
 - **Failure that predates the PR:** record the evidence and leave it alone.
 - **Bot or unambiguous feedback:** handle it per `address-feedback`. Unless
   `--no-comments` was passed, keep replies to humans factual ("Done in

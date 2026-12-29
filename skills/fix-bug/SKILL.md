@@ -17,9 +17,9 @@ description: Fix a reported bug end to end — establish the root cause with evi
 
   Fixed upstream: backport it with the `cherry-pick` skill. A fix pending in an
   open PR is not a fix. Stop and show the user that PR, since adopting,
-  monitoring or superseding it is their call. Skip this check for dependency
-  bumps and refactors, unless the bump exposed a pre-existing bug; that bug is
-  then the subject.
+  monitoring or superseding it is their call. Skip this check for a bug the
+  current branch introduced, and for dependency bumps and refactors, unless the
+  bump exposed a pre-existing bug; that bug is then the subject.
 - Scope history to the main branch, the current branch and merged PRs. Never
   run `git log --all`: unmerged branches hold code that never shipped. To read
   removed code, find the removal commit on main and run
@@ -28,8 +28,9 @@ description: Fix a reported bug end to end — establish the root cause with evi
 ## Root-cause bar
 
 Don't fix until the root cause is reproduced by a test, script or command (or
-the reason it can't be is stated, with the indirect evidence that stands in),
-and at least one alternative cause is ruled out with evidence.
+the reason it can't be is stated, with the indirect evidence that stands in).
+That is enough when the reproduction leads straight to the faulty line.
+Otherwise rule out at least one alternative cause with evidence too.
 
 Have the root cause checked cold before fixing when any of these hold:
 - it wasn't reproduced;
@@ -49,7 +50,11 @@ it only if the user accepts.
 ## Fix
 
 - A regression test is required; skipping it needs the user to accept the
-  gap explicitly.
+  gap explicitly. Run it through `<toolkit-root>/scripts/verify.py -- <command>`
+  once the fix is in, so the PR gate holds the test that matters and not only a
+  broad one.
+- Three tries at a fix that passes, then replan once, as the `review` skill
+  describes; then the user.
 - The `review` skill says which fixes need a review before the PR, and what
   the reviewer is told.
 

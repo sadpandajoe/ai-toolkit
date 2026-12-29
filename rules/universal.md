@@ -29,7 +29,8 @@ boundaries.
   that, then update the tests to match. Never change a test just to make it
   pass; when the test itself is wrong, say why in the PR.
 - **Evidence for UI changes.** A user-visible change carries before and after
-  screenshots or a short video from the running app, attached to the PR.
+  screenshots from the running app, and a short video when it moves or takes
+  several steps, attached to the PR.
 - **No PII on public surfaces, private repositories included.** PR text and
   attachment names, review replies, comments and commit messages carry no
   customer or workspace names, ticket IDs (`sc-12345`), internal URLs,

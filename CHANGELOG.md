@@ -68,6 +68,18 @@
 - The Claude `reviewer` agent has no Bash: its prompt carries the diff.
 - `second-opinion.py` says when a review was cut off, and its standard Claude
   model is the current Opus.
+- Evidence has one bar, in `create-pr`: the checks ran, one fails without the
+  change, and someone looked at the output. UI changes add a video when something
+  moves or the flow has several steps.
+- `fix-bug` and `build-feature` replan once after three failed tries, then go to
+  the user; a risky plan gets at most three review rounds. `fix-bug` asks for less
+  when the reproduction leads straight to the faulty line. `build-feature` says
+  what shows a dependency upgrade is safe.
+- `fix-ci` uses one log reader that groups failures by cause, fixes them in the
+  main session, and pushes once. The Claude `ci-investigator` runs at medium
+  effort.
+- `watch-pr` and `address-feedback` run their checks through `verify.py`, since the
+  PR gate only sees a PR being opened.
 - `rules/universal.md`: fix the root cause, not the test; attachment names and
   private repositories are under the PII rule. The reviewer grades a loosened,
   skipped or deleted test `[major]` unless the test was wrong.

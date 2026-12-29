@@ -35,6 +35,9 @@ your own reading.
 
 ## Fix
 
+Before pushing, run the fixes' check through `<toolkit-root>/scripts/verify.py
+-- <command>`: the PR gate stops an untested tree only when a PR opens.
+
 Fixes to a risky PR get the `review` skill's re-review, limited to the fixes.
 
 Every fix is a new commit on the PR branch, whatever commit it corrects.
