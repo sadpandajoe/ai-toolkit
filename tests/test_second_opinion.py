@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -49,6 +50,14 @@ class CommandTests(unittest.TestCase):
         for rule in allowed:
             self.assertRegex(rule, r"^Bash\(git (log|show|diff|blame) \*\)$")
         self.assertIn("--restricted", command)
+
+    def test_a_risky_change_gets_the_standard_model_at_xhigh_with_room_to_finish(self) -> None:
+        for provider in ("claude", "codex"):
+            command = second_opinion.build_command(provider, "standard", Path("/repo"), "contract", "xhigh")
+            self.assertEqual(second_opinion.MODELS[provider]["standard"], command[command.index("--model") + 1])
+            self.assertIn("xhigh" if provider == "claude" else 'model_reasoning_effort="xhigh"', command)
+            if provider == "claude":
+                self.assertEqual("15", command[command.index("--max-budget-usd") + 1])
 
     def test_the_contract_is_the_reviewer_body_without_frontmatter(self) -> None:
         body = second_opinion.contract_body(second_opinion.CONTRACT.read_text())
@@ -101,6 +110,51 @@ class CliTests(unittest.TestCase):
         self.assertIn("before any code is written", prompt)
         self.assertIn("the request", prompt)
         self.assertIn("1. Do the thing.", prompt)
+
+    def test_a_review_that_was_cut_off_does_not_count(self) -> None:
+        repo = self.repo()
+        (repo / "a.txt").write_text("two\n")
+        fake = repo / "bin" / "claude"
+        fake.parent.mkdir()
+        fake.write_text("#!/bin/sh\ncat > /dev/null\necho 'Error: Exceeded USD budget (5)'\nexit 1\n")
+        fake.chmod(0o755)
+        env = {**os.environ, "PATH": f"{fake.parent}:{os.environ['PATH']}"}
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--via", "claude"], cwd=repo, env=env, text=True, capture_output=True, check=False
+        )
+        self.assertEqual(1, result.returncode)
+        self.assertIn("does not count as one", result.stderr)
+
+    def test_effort_and_budget_reach_the_command(self) -> None:
+        repo = self.repo()
+        (repo / "a.txt").write_text("two\n")
+        models = second_opinion.MODELS["claude"]
+        for flags, model, effort, budget in (
+            ([], models["standard"], "high", "5"),
+            (["--effort", "xhigh"], models["standard"], "xhigh", "15"),
+            (["--deep"], models["deep"], "xhigh", "15"),
+        ):
+            with self.subTest(flags=flags):
+                result = self.run_script(repo, "--dry-run", "--via", "claude", *flags)
+                self.assertIn(f"--model {model} --effort {effort} ", result.stdout)
+                self.assertIn(f"--max-budget-usd {budget} ", result.stdout)
+        refused = self.run_script(repo, "--dry-run", "--via", "claude", "--deep", "--effort", "high")
+        self.assertEqual(2, refused.returncode)
+        self.assertIn("always runs at xhigh", refused.stderr)
+
+    def test_the_effort_reaches_a_real_run(self) -> None:
+        repo = self.repo()
+        (repo / "a.txt").write_text("two\n")
+        fake = repo / "bin" / "claude"
+        fake.parent.mkdir()
+        fake.write_text('#!/bin/sh\ncat > /dev/null\necho "$@"\n')
+        fake.chmod(0o755)
+        env = {**os.environ, "PATH": f"{fake.parent}:{os.environ['PATH']}"}
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--via", "claude", "--effort", "xhigh"],
+            cwd=repo, env=env, text=True, capture_output=True, check=False,
+        )
+        self.assertIn("--effort xhigh", result.stdout)
 
     def test_file_mode_takes_no_paths(self) -> None:
         repo = self.repo()

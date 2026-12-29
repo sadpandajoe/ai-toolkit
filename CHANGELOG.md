@@ -55,6 +55,19 @@
   after removing private details and says what it removed, stops before pushing
   a commit that holds them, and keeps the description of the user's own draft
   current.
+- `review` decides who reviews by the work: "risky" is now a short generic
+  definition instead of a list of Superset paths. Normal work by Opus whose
+  evidence holds up gets no review, other normal work gets one, and risky work
+  also gets a second opinion at xhigh (`second-opinion.py --effort xhigh`)
+  without asking. Three rounds of review and fix, one replan, then the user.
+- The reviewer reports everything and the fixer fixes only confirmed `[major]`
+  findings the change causes; the rest is listed for the user. `[major]` means
+  wrong behavior, a security or data problem, or untested changed behavior,
+  `[nitpick]` is gone, and unconfirmed findings are listed apart.
+  `address-feedback` and `watch-pr` hold bot comments to the same limit.
+- The Claude `reviewer` agent has no Bash: its prompt carries the diff.
+- `second-opinion.py` says when a review was cut off, and its standard Claude
+  model is the current Opus.
 - `rules/universal.md`: fix the root cause, not the test; attachment names and
   private repositories are under the PII rule. The reviewer grades a loosened,
   skipped or deleted test `[major]` unless the test was wrong.

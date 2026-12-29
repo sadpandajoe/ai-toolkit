@@ -1,8 +1,7 @@
 # Posting a PR Review
 
 GitHub gets clean finding descriptions only. Severity tags (`[major]`,
-`[minor]`, `[nitpick]`), confidence, scores and model provenance stay in the
-local summary. Never put them in inline comments, top-level comments or review
+`[minor]`), confidence, scores and model provenance stay in the local summary. Never put them in inline comments, top-level comments or review
 bodies unless the user asks for labeled comments.
 
 A posted comment is read by a tired engineer:

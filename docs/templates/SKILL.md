@@ -19,7 +19,7 @@ Copy to skills/<name>/SKILL.md, then delete every comment.
 - Keep it short: about 250-600 words. A long fact list (gotchas, an API
   query) goes in references/, linked from where it is needed.
 - Name no model here; agents/ and skills/review/scripts/second-opinion.py pin
-  models.
+  models. `review` is the exception: who wrote a change decides its review.
 -->
 
 <One or two sentences: what the outcome is and where it stops.>

@@ -23,14 +23,19 @@ Each comment gets **Fix**, **Skip** (with evidence why the code is right) or
 table, with comment ID, reviewer, verdict, reason and evidence, in the final
 summary.
 
+- **A bot's comment** is a Fix only when you have confirmed that the PR causes
+  wrong behavior, a security or data problem, or leaves changed behavior
+  untested. Skip the rest and list it for the user, even when it looks easy.
+- **A person's** small, clear request about this PR is a Fix. One that asks for
+  a refactor or more scope is a Discuss.
+
 When you and a reviewer disagree on architecture or a subtle correctness
 point, get a tie-break from the `review` skill's second opinion rather than
 your own reading.
 
 ## Fix
 
-After substantive fixes, run the `review` skill on them; typo-level edits
-don't need it.
+Fixes to a risky PR get the `review` skill's re-review, limited to the fixes.
 
 Every fix is a new commit on the PR branch, whatever commit it corrects.
 Rewriting history (`git commit --fixup=<sha>`, `git rebase --autosquash
