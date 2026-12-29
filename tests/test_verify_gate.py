@@ -924,7 +924,10 @@ class VerifyGateTests(unittest.TestCase):
                 while not started.exists() and time.monotonic() < until:
                     time.sleep(0.01)
                 while run.poll() is None and time.monotonic() < until:  # Ctrl-C held down
-                    os.killpg(run.pid, signal.SIGINT)
+                    try:
+                        os.killpg(run.pid, signal.SIGINT)
+                    except PermissionError:  # macOS, once the run has exited
+                        break
                     time.sleep(0.005)
                 self.assertEqual(130, run.wait(timeout=5))
                 if run.stdout:
