@@ -55,9 +55,10 @@ against the code before acting, and reject with one line of evidence. A
 reviewer also raised it, its failure reproduces, its locking assertion fails,
 or the other family confirms it when asked about that finding alone.
 
-Reviewing local changes means review and fix by default; "don't change
-anything" means report only. Substantive fixes get one delta review; a finding
-class that survives it goes to the user, not to a third round.
+A user who asks for a review gets the findings and no edits; fixing them waits
+for their word. A review another skill runs on its own change is followed by
+fixes. Substantive fixes get one delta review; a finding class that survives it
+goes to the user, not to a third round.
 
 ## Someone else's PR
 

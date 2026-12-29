@@ -49,6 +49,12 @@
   --show-current)"`, or `git merge --abort; gh pr create`.
 - A crash in the pre-push check's parser blocks a push instead of letting it
   through unchecked.
+- Instructions that stopped work or did more than was asked: `review` reports and
+  doesn't fix when the user asked for a review; `fix-ci` pushes a fix whose check
+  can't run locally and says it is untested here; `create-pr` opens the draft
+  after removing private details and says what it removed, stops before pushing
+  a commit that holds them, and keeps the description of the user's own draft
+  current.
 - `rules/universal.md`: fix the root cause, not the test; attachment names and
   private repositories are under the PII rule. The reviewer grades a loosened,
   skipped or deleted test `[major]` unless the test was wrong.
