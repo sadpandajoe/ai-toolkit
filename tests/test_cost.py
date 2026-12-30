@@ -44,9 +44,7 @@ class CostTests(unittest.TestCase):
         self.assertEqual(0.0, cost.compute_cost(usage, "unknown-provider-model"))
 
     def test_a_routed_selector_without_an_exact_price_is_a_warning(self) -> None:
-        """Prefix fallback would price a promoted model at its predecessor's rate.
-
-        A missing price skews cost reports only, so it warns rather than fails.
+        """A missing price skews cost reports only, so it warns rather than fails.
         """
         missing = [selector for selector in pinned_selectors() if selector not in PRICING]
         if missing:
@@ -102,6 +100,14 @@ class CostTests(unittest.TestCase):
         )
         self.assertIsNone(
             cost.get_pricing("claude-sonnet-5-20260601", None, require_timestamp=True)
+        )
+
+    def test_the_5_6_models_bill_their_own_cache_rate(self) -> None:
+        self.assertEqual(
+            {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_create": 5.0}, get_pricing("claude-opus-5-6")
+        )
+        self.assertEqual(
+            {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_create": 2.5}, get_pricing("claude-sonnet-5-6")
         )
 
     def test_long_prompt_tiers(self) -> None:
@@ -198,6 +204,14 @@ class PricingMechanismTests(unittest.TestCase):
         # claude-opus-5-5; the longer key wins.
         self.assertEqual(PRICING["claude-opus-5-5"], get_pricing("claude-opus-5-5-preview"))
         self.assertIsNone(get_pricing("claude-unknown-family"))
+
+    def test_a_newer_version_is_unpriced_rather_than_priced_as_an_older_one(self) -> None:
+        for model in ("claude-opus-5-99", "claude-opus-5-99-20270101", "claude-sonnet-5-5-1", "claude-haiku-5-5-2"):
+            with self.subTest(model=model):
+                self.assertIsNone(get_pricing(model, "2026-12-28T00:00:00Z"))
+        for model in ("claude-opus-5-20260601", "claude-opus-5[1m]", "claude-opus-5@20260601"):
+            with self.subTest(model=model):
+                self.assertEqual(PRICING["claude-opus-5"], get_pricing(model))
 
     def test_each_promotion_switches_exactly_at_its_boundary(self) -> None:
         for selector, standard_from, standard in PROMOTIONS:
