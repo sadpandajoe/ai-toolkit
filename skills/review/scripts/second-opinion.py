@@ -14,7 +14,8 @@ Usage:
                                           [--file FILE | PATH ...]
 
   --base REF   compare the working tree with the merge base of REF
-               (default: origin/HEAD, then main, then master)
+               (default: origin/HEAD, then main, then master); new files git
+               doesn't track or ignore are included and named on stderr
   --effort     how hard the reviewer thinks: high (default), or xhigh for
                risky changes
   --deep       the deep tier: a larger model, at xhigh effort, for security,
@@ -40,6 +41,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -76,15 +78,39 @@ def default_base(repo: Path) -> str:
     raise SystemExit("second-opinion: no origin/HEAD, main or master; pass --base REF")
 
 
-def collect_diff(repo: Path, base: str, paths: list[str]) -> str:
+def run_git(
+    repo: Path, *args: str, index: Path | None = None, stdin: str | None = None, errors: str = "surrogateescape"
+) -> str:
+    env = {**os.environ, "GIT_INDEX_FILE": str(index)} if index else None
     result = subprocess.run(
-        ["git", "-C", str(repo), "diff", "--merge-base", base, "--", *paths],
-        capture_output=True,
-        text=True,
+        ["git", "-C", str(repo), *args], input=stdin, capture_output=True, text=True, errors=errors, env=env
     )
     if result.returncode != 0:
-        raise SystemExit(f"second-opinion: git diff failed: {result.stderr.strip()}")
+        raise SystemExit(f"second-opinion: git failed: {result.stderr.strip()}")
     return result.stdout
+
+
+def new_files(repo: Path, paths: list[str]) -> list[str]:
+    """Files git neither tracks nor ignores. A nested repository lists as `dir/` and is left out."""
+    listed = run_git(repo, "ls-files", "--others", "--exclude-standard", "-z", "--", *paths)
+    return [path for path in listed.split("\0") if path and not path.endswith("/")]
+
+
+def collect_diff(repo: Path, base: str, paths: list[str], new: list[str]) -> str:
+    """`git diff` skips untracked files, so list `new` in a throwaway copy of the index."""
+    diff = ("diff", "--merge-base", base, "--", *paths)
+    if not new:
+        return run_git(repo, *diff, errors="replace")
+    with tempfile.TemporaryDirectory() as tmp:
+        index = Path(tmp) / "index"
+        current = repo / run_git(repo, "rev-parse", "--git-path", "index").strip()
+        if current.exists():
+            shutil.copyfile(current, index)
+        run_git(
+            repo, "-c", "core.hooksPath=/dev/null", "--literal-pathspecs", "add", "--intent-to-add",
+            "--pathspec-from-file=-", "--pathspec-file-nul", index=index, stdin="\0".join(new),
+        )
+        return run_git(repo, *diff, index=index, errors="replace")
 
 
 def build_prompt(diff: str, base: str, brief: str) -> str:
@@ -204,12 +230,15 @@ def main(argv: list[str] | None = None) -> int:
         prompt = build_file_prompt(subject, args.file.read_text(), args.brief)
     else:
         base = args.base or default_base(repo)
-        diff = collect_diff(repo, base, args.paths)
+        new = new_files(repo, args.paths)
+        diff = collect_diff(repo, base, args.paths, new)
         if not diff.strip():
             print(f"second-opinion: no changes against {base}", file=sys.stderr)
             return 2
         subject = f"diff against {base}"
         prompt = build_prompt(diff, base, args.brief)
+        if new:
+            print(f"second-opinion: includes new files git doesn't track: {', '.join(new)}", file=sys.stderr)
 
     if args.dry_run:
         print(" ".join(build_command(provider, tier, repo, "<reviewer contract>", args.effort)))
