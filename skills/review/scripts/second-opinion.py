@@ -45,9 +45,10 @@ import sys
 ROOT = Path(__file__).resolve().parents[3]
 CONTRACT = ROOT / "agents" / "claude" / "reviewer.md"
 
-# Promoting a model is a one-line change here.
+# Promoting a model is a one-line change here. Codex CLI needs 0.166.0 for
+# gpt-6.2-sol and 0.177.0 for gpt-6.3-astra.
 MODELS = {
-    "codex": {"standard": "gpt-6.1-sol", "deep": "gpt-6-astra"},
+    "codex": {"standard": "gpt-6.2-sol", "deep": "gpt-6.3-astra"},
     "claude": {"standard": "claude-opus-5-6", "deep": "claude-fable-5-2"},
 }
 EFFORT = {"standard": "high", "deep": "xhigh"}

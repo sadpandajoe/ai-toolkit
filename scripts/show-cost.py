@@ -29,6 +29,20 @@ PRICING = {
     # OpenAI selectors as Codex CLI names them. The usage records carry
     # Anthropic-style cache keys, so the same four fields apply; OpenAI lists
     # cache writes at 1.25x input.
+    # gpt-6.3-astra and gpt-6.2-sol checked 2026-12-30.
+    "gpt-6.3-astra": {
+        "input": 8.00,
+        "output": 40.00,
+        "cache_read": 0.40,
+        "cache_create": 10.00,
+    },
+    "gpt-6.2-sol": {
+        "input": 2.00,
+        "output": 10.00,
+        "cache_read": 0.10,
+        "cache_create": 2.50,
+    },
+    # Superseded by gpt-6.2-sol and gpt-6.3-astra; kept so older records still price.
     "gpt-6.1-sol": {
         "input": 2.00,
         "output": 10.00,

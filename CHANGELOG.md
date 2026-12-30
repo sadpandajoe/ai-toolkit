@@ -75,6 +75,8 @@
   the user; a risky plan gets at most three review rounds. `fix-bug` asks for less
   when the reproduction leads straight to the faulty line. `build-feature` says
   what shows a dependency upgrade is safe.
+- The Codex agents and the standard second opinion move to `gpt-6.2-sol`, and the
+  deep one to `gpt-6.3-astra`. They need Codex CLI 0.166.0 and 0.177.0.
 - `fix-ci` uses one log reader that groups failures by cause, fixes them in the
   main session, and pushes once. The Claude `ci-investigator` runs at medium
   effort.
