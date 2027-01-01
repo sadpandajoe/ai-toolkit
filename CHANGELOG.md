@@ -68,6 +68,8 @@
 - The Claude `reviewer` agent has no Bash: its prompt carries the diff.
 - `second-opinion.py` says when a review was cut off, and its standard Claude
   model is the current Opus.
+- `second-opinion.py` includes new files git doesn't track yet and names them; it
+  used to leave them out without saying so.
 - Evidence has one bar, in `create-pr`: the checks ran, one fails without the
   change, and someone looked at the output. UI changes add a video when something
   moves or the flow has several steps.

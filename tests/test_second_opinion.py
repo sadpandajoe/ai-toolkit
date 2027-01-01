@@ -100,6 +100,47 @@ class CliTests(unittest.TestCase):
         self.assertIn("<reviewer contract>", result.stdout)
         self.assertIn("diff against main", result.stdout)
 
+    def test_new_files_reach_the_reviewer_and_git_is_left_alone(self) -> None:
+        repo = self.repo()
+        (repo / ".gitignore").write_text("*.log\n")
+        (repo / "noise.log").write_text("ignored text\n")
+        (repo / "sub dir").mkdir()
+        (repo / "sub dir" / "né*w.py").write_text("print('new file')\n")
+        (repo / "link").symlink_to("sub dir")
+        (repo / "latin1.txt").write_bytes("café\n".encode("latin-1"))
+        subprocess.run(["git", "init", "-q", str(repo / "nested")], check=True)
+        (repo / "nested" / "inner.py").write_text("nested text\n")
+        fake = Path(tempfile.mkdtemp())
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(fake)])
+        (fake / "claude").write_text("#!/bin/sh\ncat\n")
+        (fake / "claude").chmod(0o755)
+        hook = repo / ".git" / "hooks" / "post-index-change"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f"#!/bin/sh\ntouch '{fake}/hook-ran'\n")
+        hook.chmod(0o755)
+        before = (repo / ".git" / "index").read_bytes()
+        env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"}
+
+        def review(*args: str) -> subprocess.CompletedProcess[str]:
+            command = [sys.executable, str(SCRIPT), "--via", "claude", *args]
+            return subprocess.run(command, cwd=repo, env=env, text=True, capture_output=True, check=False)
+
+        result = review()
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("+print('new file')", result.stdout)
+        self.assertIn("+++ b/link", result.stdout)
+        self.assertIn("+caf\N{REPLACEMENT CHARACTER}", result.stdout)
+        self.assertNotIn("ignored text", result.stdout)
+        self.assertNotIn("nested text", result.stdout)
+        self.assertIn("sub dir/né*w.py", result.stderr)
+        self.assertEqual(before, (repo / ".git" / "index").read_bytes())
+        self.assertFalse((fake / "hook-ran").exists())
+
+        limited = review("sub dir")
+        self.assertIn("+print('new file')", limited.stdout)
+        self.assertNotIn("+++ b/link", limited.stdout)
+        self.assertNotIn("link", limited.stderr)
+
     def test_file_mode_reviews_a_file_instead_of_a_diff(self) -> None:
         repo = self.repo()
         (repo / "PLAN.md").write_text("1. Do the thing.\n")
