@@ -95,6 +95,9 @@
 - `second-opinion.py`'s deep Claude tier moves to `claude-fable-5-2`, and
   `show-cost.py` prices it. A test holds the Codex agents' model and effort
   equal to its pins.
+- `show-cost.py` prices Opus 5.6 and Sonnet 5.6, which it billed at the rates of
+  Opus 5 and Sonnet 5. A version it doesn't know is now shown as unpriced
+  instead of taking an older model's price.
 - `superset-local` keeps three worktree failure modes: Node version, a stale
   `.env.local`, a leaked venv.
 
