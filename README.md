@@ -63,7 +63,10 @@ the hook sees them:
 
 Requirements: Python 3.11 or newer for the git guard and the scripts, bash 3.2
 or newer for the hooks, `gh` for the GitHub skills, and Node for the Preset
-and QA scripts.
+and QA scripts. The Codex agents and the standard second opinion need Codex CLI
+0.166.0 or newer, and the deep second opinion 0.177.0 or newer. `setup.sh` keeps
+whatever Codex it finds, so check with `codex --version`; `npm install -g
+@openai/codex@latest` updates an npm install.
 
 ### Migrating from v0.3 (`bin/aitk install`)
 

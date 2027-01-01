@@ -1,6 +1,6 @@
 name = "ci-investigator"
 description = "Read-only CI failure investigator. Enumerates every failing check on a PR or commit, including external CI such as Jenkins, pulls the failing logs, and returns one classified record per cause, keeping raw logs out of the main session. Use when fixing or watching CI. Never fixes, reruns or pushes."
-model = "gpt-6.1-sol"
+model = "gpt-6.2-sol"
 model_reasoning_effort = "high"
 sandbox_mode = "read-only"
 

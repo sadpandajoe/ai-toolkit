@@ -32,7 +32,7 @@ class CommandTests(unittest.TestCase):
         command = second_opinion.build_command("codex", "standard", Path("/repo"), contract)
         self.assertEqual(["codex", "exec"], command[:2])
         self.assertEqual("read-only", command[command.index("--sandbox") + 1])
-        self.assertEqual("gpt-6.1-sol", command[command.index("--model") + 1])
+        self.assertEqual("gpt-6.2-sol", command[command.index("--model") + 1])
         self.assertIn('model_reasoning_effort="high"', command)
         # The contract is one TOML basic string, quotes escaped.
         self.assertIn("developer_instructions=" + json.dumps(contract), command)

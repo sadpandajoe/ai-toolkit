@@ -1,6 +1,6 @@
 name = "reviewer"
 description = "Independent, read-only code reviewer for a diff or PR. Returns severity-tagged findings ([major]/[minor]) with file:line and locking assertions. Use for a cold review of a change you did not write in this context; never for implementing or fixing."
-model = "gpt-6.1-sol"
+model = "gpt-6.2-sol"
 model_reasoning_effort = "high"
 sandbox_mode = "read-only"
 

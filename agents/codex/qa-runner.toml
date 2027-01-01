@@ -1,6 +1,6 @@
 name = "qa-runner"
 description = "Runs browser scenarios against a local stack or a Preset staging or dev workspace and returns per-scenario results with screenshot and video paths, including before/after captures for UI changes. Keeps browser output out of the parent session. Never targets production. Use when a skill needs UI evidence or a manual test run."
-model = "gpt-6.1-sol"
+model = "gpt-6.2-sol"
 model_reasoning_effort = "high"
 sandbox_mode = "workspace-write"
 
