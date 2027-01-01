@@ -97,7 +97,20 @@ PRICING = {
         "cache_read": 1.00,
         "cache_create": 12.50,
     },
-    # Opus 5.5 and Sonnet 5.5 cache reads bill at 0.05x input, not the usual 0.1x.
+    # Opus and Sonnet 5.6 and 5.5 cache reads bill at 0.05x input, not the usual 0.1x.
+    # 5.6 rates checked 2026-12-30.
+    "claude-opus-5-6": {
+        "input": 4.00,
+        "output": 20.00,
+        "cache_read": 0.20,
+        "cache_create": 5.00,
+    },
+    "claude-sonnet-5-6": {
+        "input": 2.00,
+        "output": 10.00,
+        "cache_read": 0.10,
+        "cache_create": 2.50,
+    },
     "claude-opus-5-5": {
         "input": 4.00,
         "output": 20.00,
@@ -234,7 +247,9 @@ def get_pricing(
 
     A promotion applies only to its exact selector (or the dated form), so a
     newer model whose name extends an older one never inherits its schedule.
-    `prompt_tokens` selects the long-prompt tier where a model has one.
+    `prompt_tokens` selects the long-prompt tier where a model has one. A longer
+    name takes its selector's price unless a version number follows: 5.7 is a new
+    model with its own price, not a kind of 5.
     """
     for selector, standard_from, standard in PROMOTIONS:
         if _is_selector(model, selector):
@@ -249,7 +264,7 @@ def get_pricing(
     base = PRICING.get(model)
     if base is None:
         for key in sorted(PRICING, key=len, reverse=True):
-            if model.startswith(key):
+            if model.startswith(key) and not re.match(r"-\d{1,7}(?!\d)", model[len(key) :]):
                 base = PRICING[key]
                 break
     if base is None:
