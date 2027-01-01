@@ -100,6 +100,12 @@
   instead of taking an older model's price.
 - `superset-local` keeps three worktree failure modes: Node version, a stale
   `.env.local`, a leaked venv.
+- `rules/universal.md`: before any change the agent says what the user will get
+  and why, then keeps going. A reason the user gave widens a fix to the other
+  places it covers; a guessed one only lists them. Reports are short. To
+  make room, the UI evidence rule is left to `create-pr`, which already had it,
+  and the git guard rule no longer repeats what the hook's messages say.
+  `fix-bug` and `build-feature` match.
 
 ## 0.4.0 — 2026-11-06
 

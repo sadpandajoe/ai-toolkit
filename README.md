@@ -13,8 +13,9 @@ happen.
 
 - **Skills** (`skills/`) hold facts, one skill per outcome, triggered by the
   skill's description. There is no router.
-- **Rules** (`rules/universal.md`) are the only always-on text: the
-  authorization, safety, evidence and PII boundaries.
+- **Rules** (`rules/universal.md`) are the only always-on text: how
+  to read a request and report back, and the authorization, safety and PII
+  boundaries.
 - **Hooks** (`hooks/`) enforce the boundaries deterministically, whatever the
   model reads.
 - **Agents** (`agents/`) exist only where a fresh context pays for itself:
