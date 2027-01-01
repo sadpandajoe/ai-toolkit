@@ -11,8 +11,12 @@ Fetch a Shortcut reference with the `shortcut` skill. A ticket with clear
 acceptance criteria is already the brief.
 
 Write a short brief first when the request is loose, spans several product
-surfaces, or has unclear acceptance criteria. It always lists **non-goals**:
-without them reviewers suggest additions that were left out on purpose.
+surfaces, or has unclear acceptance criteria. It always lists:
+- **problem**: what is wrong today and for whom, marked as a guess when the
+  user didn't say;
+- **deliverables**: what exists when the work is done;
+- **non-goals**: without them reviewers suggest additions that were left out on
+  purpose.
 
 A product or UX trade-off the brief can't settle goes to the user once, with
 options.
@@ -78,7 +82,7 @@ usable notes gets its changes read from the diff between the two versions.
 - A fresh git worktree shares `.git` but not dependencies, build outputs or
   `.env` files. Install from the lockfile and copy the `.env*` files from the
   main checkout. Ask before copying one named for production.
-- User-visible changes carry before/after evidence per the toolkit rules;
+- User-visible changes carry the before/after evidence `create-pr` asks for;
   capture it with the `test-pr` skill, starting with **before** while the app
   still runs the unchanged code.
 - Open the draft PR with the `create-pr` skill. For work that spans sessions,

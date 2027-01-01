@@ -47,6 +47,9 @@ endpoint should enforce the property too, by defaulting or capping page size,
 validating scoping, or capping batch size. List it as a latent finding, and fix
 it only if the user accepts.
 
+The same bug in other places isn't a latent bug. Where the reason the user gave
+covers those places too, fixing them is part of the fix; otherwise list them.
+
 ## Fix
 
 - A regression test is required; skipping it needs the user to accept the
@@ -62,7 +65,7 @@ it only if the user accepts.
 
 Open a draft PR with the `create-pr` skill. Its description leads with
 **Incident Root Cause**, then **Latent Bugs / Hardening** when there are any.
-User-visible fixes carry the before/after evidence the toolkit rules require;
+User-visible fixes carry the before/after evidence `create-pr` asks for;
 capture it with the `test-pr` skill, starting with **before** while the app
 still runs the unfixed code. For work that spans
 sessions, keep notes per the `handoff` skill.
